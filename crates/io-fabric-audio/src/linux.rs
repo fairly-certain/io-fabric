@@ -3,12 +3,23 @@
 
 use crate::AudioError;
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// Default low-latency target (in milliseconds) for Linux `PipeWire` CLI fallback streams.
 pub const DEFAULT_LINUX_LATENCY_MS: u32 = 5;
+
+/// Default initial advertised output latency (in milliseconds) for the virtual headphone sink.
+pub const DEFAULT_VIRTUAL_SINK_LATENCY_MS: u32 = 240;
+
+/// Default `PipeWire` node name for the virtual headphone sink.
+pub const DEFAULT_VIRTUAL_SINK_NODE_NAME: &str = "io-fabric-headphones";
+
+/// Default human-readable description for the virtual headphone sink.
+pub const DEFAULT_VIRTUAL_SINK_DESCRIPTION: &str = "IO Fabric Headphones";
 
 /// Maximum time `ManagedChild::drop` waits while reaping a killed subprocess.
 const DROP_REAP_TIMEOUT: Duration = Duration::from_millis(20);
@@ -121,6 +132,44 @@ impl Drop for ManagedChild {
 
 fn vmic_feed_sink_name(node_name: &str) -> String {
     format!("{node_name}-feed")
+}
+
+fn virtual_sink_monitor_source_name(node_name: &str) -> String {
+    format!("{node_name}-monitor")
+}
+
+fn virtual_sink_loopback_args(
+    node_name: &str,
+    description: &str,
+    channels: u8,
+    latency_ms: u32,
+    reported_latency_ms: u32,
+) -> Vec<String> {
+    let monitor_name = virtual_sink_monitor_source_name(node_name);
+    let reported_ns = u64::from(reported_latency_ms).saturating_mul(1_000_000);
+    let position_prop = match channels {
+        1 => " audio.position=MONO",
+        2 => " audio.position=FL,FR",
+        _ => "",
+    };
+    let capture_props = format!(
+        "media.class=Audio/Sink node.name={node_name} node.description=\"{description}\" node.virtual=true{position_prop} latency.internal.ns={reported_ns}"
+    );
+    let playback_props = format!(
+        "media.class=Audio/Source node.name={monitor_name} node.description=\"{description} Monitor\" priority.session=0"
+    );
+    vec![
+        "-n".to_owned(),
+        node_name.to_owned(),
+        "-c".to_owned(),
+        channels.to_string(),
+        "-l".to_owned(),
+        latency_ms.to_string(),
+        "--capture-props".to_owned(),
+        capture_props,
+        "--playback-props".to_owned(),
+        playback_props,
+    ]
 }
 
 fn loopback_args(node_name: &str, description: &str, channels: u8, latency_ms: u32) -> Vec<String> {
@@ -397,6 +446,293 @@ impl LinuxVirtualMic {
 }
 
 #[derive(Debug)]
+struct CliVirtualSink {
+    node_name: String,
+    reported_latency_ms: Arc<AtomicU32>,
+    // Field order guarantees `stdout` closes before `recorder` and `loopback` are killed/reaped.
+    stdout: ChildStdout,
+    recorder: ManagedChild,
+    loopback: ManagedChild,
+}
+
+impl CliVirtualSink {
+    async fn spawn(
+        node_name: &str,
+        description: &str,
+        sample_rate_hz: u32,
+        channels: u8,
+        initial_latency_ms: u32,
+    ) -> Result<Self, AudioError> {
+        let monitor_name = virtual_sink_monitor_source_name(node_name);
+        let mut loopback = ManagedChild::new(
+            Command::new("pw-loopback")
+                .args(virtual_sink_loopback_args(
+                    node_name,
+                    description,
+                    channels,
+                    DEFAULT_LINUX_LATENCY_MS,
+                    initial_latency_ms,
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?,
+        );
+
+        // Brief settle window so WirePlumber registers the passive monitor source before pw-record targets it.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(status) = loopback.try_wait()? {
+            return Err(AudioError::Backend(format!(
+                "pw-loopback exited early with {status}"
+            )));
+        }
+
+        let mut recorder = ManagedChild::new(
+            Command::new("pw-record")
+                .args(capture_args(
+                    Some(&monitor_name),
+                    false,
+                    sample_rate_hz,
+                    channels,
+                    DEFAULT_LINUX_LATENCY_MS,
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?,
+        );
+
+        let stdout = recorder
+            .take_stdout()
+            .ok_or_else(|| AudioError::Backend("pw-record stdout missing".into()))?;
+
+        Ok(Self {
+            node_name: node_name.to_owned(),
+            reported_latency_ms: Arc::new(AtomicU32::new(initial_latency_ms)),
+            stdout,
+            recorder,
+            loopback,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum VirtualSinkLatencyControlInner {
+    #[cfg(feature = "pipewire-native")]
+    Native(crate::linux_pw::NativeVirtualSinkLatencyControl),
+    Cli(Arc<AtomicU32>),
+}
+
+/// Cloneable handle for dynamically updating a [`LinuxVirtualSink`]'s advertised
+/// output latency from another task without interrupting `read_exact`.
+#[derive(Clone, Debug)]
+pub struct LinuxVirtualSinkLatencyControl {
+    inner: VirtualSinkLatencyControlInner,
+}
+
+impl LinuxVirtualSinkLatencyControl {
+    /// Currently advertised output latency in milliseconds.
+    #[must_use]
+    pub fn reported_latency_ms(&self) -> u32 {
+        match &self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkLatencyControlInner::Native(native) => native.reported_latency_ms(),
+            VirtualSinkLatencyControlInner::Cli(latency) => latency.load(Ordering::Acquire),
+        }
+    }
+
+    /// Update the advertised output latency in milliseconds for A/V lip-sync compensation.
+    pub fn set_reported_latency_ms(&self, latency_ms: u32) -> Result<(), AudioError> {
+        match &self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkLatencyControlInner::Native(native) => {
+                native.set_reported_latency_ms(latency_ms)
+            }
+            VirtualSinkLatencyControlInner::Cli(latency) => {
+                latency.store(latency_ms, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum VirtualSinkInner {
+    #[cfg(feature = "pipewire-native")]
+    Native(crate::linux_pw::NativeVirtualSink),
+    Cli(Box<CliVirtualSink>),
+}
+
+/// Linux `PipeWire` virtual headphone sink preferring native in-process `PipeWire`
+/// (when built with `pipewire-native`) and falling back to `pw-loopback` + `pw-record`.
+///
+/// Exposes a latency-compensated OS `Audio/Sink` (`"IO Fabric Headphones"`) routed into a
+/// passive internal monitor source so audio never leaks to local speakers.
+#[derive(Debug)]
+pub struct LinuxVirtualSink {
+    inner: VirtualSinkInner,
+}
+
+impl LinuxVirtualSink {
+    /// Spawn a fresh `PipeWire` virtual headphone sink node, preferring native `PipeWire`
+    /// when enabled and falling back to the CLI backend if native creation fails.
+    pub async fn spawn(
+        node_name: &str,
+        description: &str,
+        sample_rate_hz: u32,
+        channels: u8,
+        initial_latency_ms: u32,
+    ) -> Result<Self, AudioError> {
+        #[cfg(feature = "pipewire-native")]
+        {
+            let native_err = match crate::linux_pw::NativeVirtualSink::spawn(
+                node_name,
+                description,
+                sample_rate_hz,
+                channels,
+                initial_latency_ms,
+            ) {
+                Ok(native) => {
+                    return Ok(Self {
+                        inner: VirtualSinkInner::Native(native),
+                    });
+                }
+                Err(err) => err,
+            };
+            match CliVirtualSink::spawn(
+                node_name,
+                description,
+                sample_rate_hz,
+                channels,
+                initial_latency_ms,
+            )
+            .await
+            {
+                Ok(cli) => Ok(Self {
+                    inner: VirtualSinkInner::Cli(Box::new(cli)),
+                }),
+                Err(cli_err) => Err(format_fallback_error(native_err, cli_err)),
+            }
+        }
+        #[cfg(not(feature = "pipewire-native"))]
+        {
+            Self::spawn_cli(
+                node_name,
+                description,
+                sample_rate_hz,
+                channels,
+                initial_latency_ms,
+            )
+            .await
+        }
+    }
+
+    /// Spawn a virtual headphone sink backed explicitly by `pw-loopback` + `pw-record`.
+    pub async fn spawn_cli(
+        node_name: &str,
+        description: &str,
+        sample_rate_hz: u32,
+        channels: u8,
+        initial_latency_ms: u32,
+    ) -> Result<Self, AudioError> {
+        let cli = CliVirtualSink::spawn(
+            node_name,
+            description,
+            sample_rate_hz,
+            channels,
+            initial_latency_ms,
+        )
+        .await?;
+        Ok(Self {
+            inner: VirtualSinkInner::Cli(Box::new(cli)),
+        })
+    }
+
+    /// Active backend powering this virtual headphone sink.
+    #[must_use]
+    pub const fn backend(&self) -> LinuxAudioBackend {
+        match &self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkInner::Native(_) => LinuxAudioBackend::NativePipeWire,
+            VirtualSinkInner::Cli(_) => LinuxAudioBackend::CliFallback,
+        }
+    }
+
+    /// `PipeWire` node name exposed to OS apps.
+    #[must_use]
+    pub fn node_name(&self) -> &str {
+        match &self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkInner::Native(native) => native.node_name(),
+            VirtualSinkInner::Cli(cli) => &cli.node_name,
+        }
+    }
+
+    /// Currently advertised output latency in milliseconds.
+    #[must_use]
+    pub fn reported_latency_ms(&self) -> u32 {
+        match &self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkInner::Native(native) => native.reported_latency_ms(),
+            VirtualSinkInner::Cli(cli) => cli.reported_latency_ms.load(Ordering::Acquire),
+        }
+    }
+
+    /// Return a cloneable handle for live latency updates while another task owns `read_exact`.
+    #[must_use]
+    pub fn latency_control(&self) -> LinuxVirtualSinkLatencyControl {
+        let inner = match &self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkInner::Native(native) => {
+                VirtualSinkLatencyControlInner::Native(native.latency_control())
+            }
+            VirtualSinkInner::Cli(cli) => {
+                VirtualSinkLatencyControlInner::Cli(Arc::clone(&cli.reported_latency_ms))
+            }
+        };
+        LinuxVirtualSinkLatencyControl { inner }
+    }
+
+    /// Update the advertised output latency in milliseconds for A/V lip-sync compensation.
+    pub fn set_reported_latency_ms(&self, latency_ms: u32) -> Result<(), AudioError> {
+        self.latency_control().set_reported_latency_ms(latency_ms)
+    }
+
+    /// Read one exact-sized raw interleaved S16LE PCM frame chunk.
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), AudioError> {
+        match &mut self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkInner::Native(native) => native.read_exact(buf).await,
+            VirtualSinkInner::Cli(cli) => {
+                cli.stdout.read_exact(buf).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Cleanly terminate the virtual headphone sink so the OS sink vanishes immediately.
+    pub async fn close(self) {
+        match self.inner {
+            #[cfg(feature = "pipewire-native")]
+            VirtualSinkInner::Native(native) => native.close().await,
+            VirtualSinkInner::Cli(cli) => {
+                let CliVirtualSink {
+                    stdout,
+                    mut recorder,
+                    mut loopback,
+                    ..
+                } = *cli;
+                drop(stdout);
+                recorder.kill_and_wait().await;
+                loopback.kill_and_wait().await;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct CliAudioCapture {
     // Field order guarantees `stdout` closes before `child` is killed/reaped.
     stdout: ChildStdout,
@@ -648,6 +984,65 @@ mod tests {
     #[test]
     fn default_latency_is_5ms() {
         assert_eq!(DEFAULT_LINUX_LATENCY_MS, 5);
+    }
+
+    #[test]
+    fn default_virtual_sink_constants_match_contract() {
+        assert_eq!(DEFAULT_VIRTUAL_SINK_LATENCY_MS, 240);
+        assert_eq!(DEFAULT_VIRTUAL_SINK_NODE_NAME, "io-fabric-headphones");
+        assert_eq!(DEFAULT_VIRTUAL_SINK_DESCRIPTION, "IO Fabric Headphones");
+    }
+
+    #[test]
+    fn virtual_sink_monitor_source_name_appends_suffix() {
+        assert_eq!(
+            virtual_sink_monitor_source_name("io-fabric-headphones"),
+            "io-fabric-headphones-monitor"
+        );
+    }
+
+    #[test]
+    fn virtual_sink_loopback_args_stereo_include_latency_and_positions() {
+        let args = virtual_sink_loopback_args(
+            DEFAULT_VIRTUAL_SINK_NODE_NAME,
+            DEFAULT_VIRTUAL_SINK_DESCRIPTION,
+            2,
+            DEFAULT_LINUX_LATENCY_MS,
+            DEFAULT_VIRTUAL_SINK_LATENCY_MS,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-n",
+                "io-fabric-headphones",
+                "-c",
+                "2",
+                "-l",
+                "5",
+                "--capture-props",
+                "media.class=Audio/Sink node.name=io-fabric-headphones node.description=\"IO Fabric Headphones\" node.virtual=true audio.position=FL,FR latency.internal.ns=240000000",
+                "--playback-props",
+                "media.class=Audio/Source node.name=io-fabric-headphones-monitor node.description=\"IO Fabric Headphones Monitor\" priority.session=0",
+            ]
+        );
+    }
+
+    #[test]
+    fn virtual_sink_loopback_args_mono_and_multichannel_positions() {
+        let mono = virtual_sink_loopback_args("custom-sink", "Custom Sink", 1, 5, 180);
+        assert!(mono[7].contains("audio.position=MONO"));
+        assert!(mono[7].contains("latency.internal.ns=180000000"));
+        assert!(!mono[7].contains("FL,FR"));
+
+        let quad = virtual_sink_loopback_args("quad-sink", "Quad Sink", 4, 5, 0);
+        assert!(!quad[7].contains("audio.position="));
+        assert!(quad[7].contains("latency.internal.ns=0"));
+
+        let max_ms = virtual_sink_loopback_args("max-sink", "Max Sink", 2, 5, u32::MAX);
+        assert!(max_ms[7].contains(&format!(
+            "latency.internal.ns={}",
+            u64::from(u32::MAX) * 1_000_000
+        )));
     }
 
     #[test]

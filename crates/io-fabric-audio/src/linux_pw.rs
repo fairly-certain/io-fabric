@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::io::Cursor;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -19,6 +19,19 @@ use tokio::sync::Notify;
 
 /// Default low-latency target (in milliseconds) for native `PipeWire` streams.
 pub const DEFAULT_PIPEWIRE_LATENCY_MS: u32 = 5;
+
+/// Default initial advertised output latency (in ms) for the virtual headphone sink
+/// before remote `LinkFeedback` telemetry refines it.
+pub const DEFAULT_VIRTUAL_SINK_LATENCY_MS: u32 = 240;
+
+/// Default `PipeWire` node name for the virtual headphone sink.
+pub const DEFAULT_VIRTUAL_SINK_NODE_NAME: &str = "io-fabric-headphones";
+
+/// Default human-readable `PipeWire` description for the virtual headphone sink.
+pub const DEFAULT_VIRTUAL_SINK_DESCRIPTION: &str = "IO Fabric Headphones";
+
+/// Nanoseconds per millisecond for `SPA` latency parameter conversion.
+const NS_PER_MS: u64 = 1_000_000;
 
 /// Pre-allocated ring buffer duration in milliseconds for S16LE PCM exchange.
 const RING_CAPACITY_MS: u64 = 60;
@@ -205,6 +218,76 @@ fn build_audio_format_pod(sample_rate_hz: u32, channels: u8) -> Result<Vec<u8>, 
     Ok(cursor.into_inner())
 }
 
+fn latency_ns(latency_ms: u32) -> i64 {
+    // u32::MAX * 1_000_000 (~4.29e15) fits comfortably inside i64::MAX (~9.22e18).
+    i64::try_from(u64::from(latency_ms).saturating_mul(NS_PER_MS)).unwrap_or(i64::MAX)
+}
+
+/// Serializes a `SPA` `Latency` parameter `Pod` for a given stream direction.
+fn build_latency_pod(
+    direction: spa::utils::Direction,
+    latency_ms: u32,
+) -> Result<Vec<u8>, AudioError> {
+    let ns = latency_ns(latency_ms);
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamLatency.as_raw(),
+        id: spa::param::ParamType::Latency.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_LATENCY_direction,
+                spa::pod::Value::Id(spa::utils::Id(direction.as_raw())),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_LATENCY_minQuantum,
+                spa::pod::Value::Float(0.0),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_LATENCY_maxQuantum,
+                spa::pod::Value::Float(0.0),
+            ),
+            spa::pod::Property::new(spa::sys::SPA_PARAM_LATENCY_minRate, spa::pod::Value::Int(0)),
+            spa::pod::Property::new(spa::sys::SPA_PARAM_LATENCY_maxRate, spa::pod::Value::Int(0)),
+            spa::pod::Property::new(spa::sys::SPA_PARAM_LATENCY_minNs, spa::pod::Value::Long(ns)),
+            spa::pod::Property::new(spa::sys::SPA_PARAM_LATENCY_maxNs, spa::pod::Value::Long(ns)),
+        ],
+    };
+    let (cursor, _) = spa::pod::serialize::PodSerializer::serialize(
+        Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map_err(|err| AudioError::Backend(format!("serialize SPA latency pod: {err:?}")))?;
+    Ok(cursor.into_inner())
+}
+
+/// Serializes a `SPA` `ProcessLatency` parameter `Pod` with fixed nanosecond delay.
+fn build_process_latency_pod(latency_ms: u32) -> Result<Vec<u8>, AudioError> {
+    let ns = latency_ns(latency_ms);
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamProcessLatency.as_raw(),
+        id: spa::param::ParamType::ProcessLatency.as_raw(),
+        properties: vec![
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_PROCESS_LATENCY_quantum,
+                spa::pod::Value::Float(0.0),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_PROCESS_LATENCY_rate,
+                spa::pod::Value::Int(0),
+            ),
+            spa::pod::Property::new(
+                spa::sys::SPA_PARAM_PROCESS_LATENCY_ns,
+                spa::pod::Value::Long(ns),
+            ),
+        ],
+    };
+    let (cursor, _) = spa::pod::serialize::PodSerializer::serialize(
+        Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .map_err(|err| AudioError::Backend(format!("serialize SPA process latency pod: {err:?}")))?;
+    Ok(cursor.into_inner())
+}
+
 fn build_virtual_mic_props(
     node_name: &str,
     description: &str,
@@ -220,6 +303,33 @@ fn build_virtual_mic_props(
         *pw::keys::NODE_VIRTUAL => "true",
         *pw::keys::NODE_AUTOCONNECT => "false",
     }
+}
+
+fn build_virtual_sink_props(
+    node_name: &str,
+    description: &str,
+    sample_rate_hz: u32,
+    channels: u8,
+    initial_latency_ms: u32,
+) -> pw::properties::PropertiesBox {
+    let latency = latency_fraction(sample_rate_hz, DEFAULT_PIPEWIRE_LATENCY_MS);
+    let internal_latency_ns = latency_ns(initial_latency_ms).to_string();
+    let mut props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CLASS => "Audio/Sink",
+        *pw::keys::NODE_NAME => node_name,
+        *pw::keys::NODE_DESCRIPTION => description,
+        *pw::keys::NODE_LATENCY => latency,
+        *pw::keys::NODE_VIRTUAL => "true",
+        *pw::keys::NODE_AUTOCONNECT => "false",
+        "latency.internal.ns" => internal_latency_ns,
+    };
+    match channels {
+        1 => props.insert("audio.position", "MONO"),
+        2 => props.insert("audio.position", "FL,FR"),
+        _ => {}
+    }
+    props
 }
 
 fn build_capture_props(
@@ -260,16 +370,28 @@ fn build_playback_props(
     props
 }
 
+enum LoopCommand {
+    Quit,
+    UpdateLatencyMs {
+        latency_ms: u32,
+        reply: SyncSender<Result<(), String>>,
+    },
+}
+
 /// Owned handle to a dedicated `PipeWire` main-loop thread with clean shutdown on `close` or `Drop`.
 struct PipeWireThreadHandle {
-    quit_tx: Option<pw::channel::Sender<()>>,
+    cmd_tx: Option<pw::channel::Sender<LoopCommand>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PipeWireThreadHandle {
+    fn clone_sender(&self) -> Option<pw::channel::Sender<LoopCommand>> {
+        self.cmd_tx.clone()
+    }
+
     async fn close(mut self) {
-        if let Some(tx) = self.quit_tx.take() {
-            let _ = tx.send(());
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(LoopCommand::Quit);
         }
         if let Some(handle) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
@@ -282,8 +404,8 @@ impl PipeWireThreadHandle {
 
 impl Drop for PipeWireThreadHandle {
     fn drop(&mut self) {
-        if let Some(tx) = self.quit_tx.take() {
-            let _ = tx.send(());
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(LoopCommand::Quit);
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -299,6 +421,8 @@ struct StreamSpec {
     sample_rate_hz: u32,
     channels: u8,
     pod_bytes: Vec<u8>,
+    initial_latency_pod_bytes: Option<Vec<u8>>,
+    initial_direction_latency_pod_bytes: Option<Vec<u8>>,
     props_kind: StreamPropsKind,
 }
 
@@ -306,6 +430,11 @@ enum StreamPropsKind {
     VirtualMic {
         node_name: String,
         description: String,
+    },
+    VirtualSink {
+        node_name: String,
+        description: String,
+        initial_latency_ms: u32,
     },
     Capture {
         target: Option<String>,
@@ -317,12 +446,23 @@ enum StreamPropsKind {
 }
 
 impl StreamPropsKind {
-    fn into_properties(self, sample_rate_hz: u32) -> pw::properties::PropertiesBox {
+    fn into_properties(self, sample_rate_hz: u32, channels: u8) -> pw::properties::PropertiesBox {
         match self {
             Self::VirtualMic {
                 node_name,
                 description,
             } => build_virtual_mic_props(&node_name, &description, sample_rate_hz),
+            Self::VirtualSink {
+                node_name,
+                description,
+                initial_latency_ms,
+            } => build_virtual_sink_props(
+                &node_name,
+                &description,
+                sample_rate_hz,
+                channels,
+                initial_latency_ms,
+            ),
             Self::Capture {
                 target,
                 capture_sink_monitor,
@@ -330,6 +470,26 @@ impl StreamPropsKind {
             Self::Playback { target } => build_playback_props(target.as_deref(), sample_rate_hz),
         }
     }
+}
+
+fn apply_stream_latency(
+    stream_weak: &pw::stream::StreamWeak,
+    latency_ms: u32,
+) -> Result<(), String> {
+    let stream = stream_weak
+        .upgrade()
+        .ok_or_else(|| "PipeWire stream dropped".to_owned())?;
+    let proc_bytes = build_process_latency_pod(latency_ms).map_err(|err| err.to_string())?;
+    let lat_bytes = build_latency_pod(spa::utils::Direction::Input, latency_ms)
+        .map_err(|err| err.to_string())?;
+    let proc_pod = spa::pod::Pod::from_bytes(&proc_bytes)
+        .ok_or_else(|| "invalid serialized SPA process latency pod".to_owned())?;
+    let lat_pod = spa::pod::Pod::from_bytes(&lat_bytes)
+        .ok_or_else(|| "invalid serialized SPA latency pod".to_owned())?;
+    let mut params = [proc_pod, lat_pod];
+    stream
+        .update_params(&mut params)
+        .map_err(|err| format!("update PipeWire latency params: {err}"))
 }
 
 fn mark_stream_closed(
@@ -428,7 +588,7 @@ fn spawn_pw_stream(
     notify: Option<Arc<Notify>>,
 ) -> Result<(u32, PipeWireThreadHandle), AudioError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
-    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let (cmd_tx, cmd_rx) = pw::channel::channel::<LoopCommand>();
     let stride = frame_stride_bytes(spec.channels);
     let default_quantum_frames = quantum_frames(spec.sample_rate_hz, DEFAULT_PIPEWIRE_LATENCY_MS);
 
@@ -444,7 +604,7 @@ fn spawn_pw_stream(
                 &ring,
                 &closed,
                 notify.as_ref(),
-                quit_rx,
+                cmd_rx,
                 &ready_slot,
             );
             if let Err(err) = result {
@@ -458,17 +618,17 @@ fn spawn_pw_stream(
         Ok(Ok(node_id)) => Ok((
             node_id,
             PipeWireThreadHandle {
-                quit_tx: Some(quit_tx),
+                cmd_tx: Some(cmd_tx),
                 thread: Some(handle),
             },
         )),
         Ok(Err(msg)) => {
-            let _ = quit_tx.send(());
+            let _ = cmd_tx.send(LoopCommand::Quit);
             let _ = handle.join();
             Err(AudioError::Backend(msg))
         }
         Err(err) => {
-            let _ = quit_tx.send(());
+            let _ = cmd_tx.send(LoopCommand::Quit);
             Err(AudioError::Backend(format!(
                 "{thread_name} startup failed: {err}"
             )))
@@ -486,7 +646,7 @@ fn run_pw_loop(
     ring: &Arc<Mutex<PcmByteRing>>,
     closed: &Arc<AtomicBool>,
     notify: Option<&Arc<Notify>>,
-    quit_rx: pw::channel::Receiver<()>,
+    cmd_rx: pw::channel::Receiver<LoopCommand>,
     ready_slot: &ReadySlot,
 ) -> Result<(), String> {
     pw::init();
@@ -499,13 +659,22 @@ fn run_pw_loop(
         .connect_rc(None)
         .map_err(|err| format!("connect PipeWire core: {err}"))?;
 
-    let props = spec.props_kind.into_properties(spec.sample_rate_hz);
-    let stream = pw::stream::StreamBox::new(&core, &spec.stream_name, props)
+    let props = spec
+        .props_kind
+        .into_properties(spec.sample_rate_hz, spec.channels);
+    let stream = pw::stream::StreamRc::new(core, &spec.stream_name, props)
         .map_err(|err| format!("create PipeWire stream: {err}"))?;
 
-    let _quit_attached = quit_rx.attach(mainloop.loop_(), {
+    let _cmd_attached = cmd_rx.attach(mainloop.loop_(), {
         let ml = mainloop.clone();
-        move |()| ml.quit()
+        let stream_weak = stream.downgrade();
+        move |cmd| match cmd {
+            LoopCommand::Quit => ml.quit(),
+            LoopCommand::UpdateLatencyMs { latency_ms, reply } => {
+                let result = apply_stream_latency(&stream_weak, latency_ms);
+                let _ = reply.send(result);
+            }
+        }
     });
 
     let ring_state = Arc::clone(ring);
@@ -549,11 +718,32 @@ fn run_pw_loop(
         .register()
         .map_err(|err| format!("register stream listener: {err}"))?;
 
-    let pod = spa::pod::Pod::from_bytes(&spec.pod_bytes)
+    let format_pod = spa::pod::Pod::from_bytes(&spec.pod_bytes)
         .ok_or_else(|| "invalid serialized SPA audio format pod".to_owned())?;
-    let mut params = [pod];
+    let latency_pod = match spec.initial_latency_pod_bytes.as_deref() {
+        Some(bytes) => Some(
+            spa::pod::Pod::from_bytes(bytes)
+                .ok_or_else(|| "invalid serialized SPA process latency pod".to_owned())?,
+        ),
+        None => None,
+    };
+    let mut params_vec = Vec::with_capacity(3);
+    params_vec.push(format_pod);
+    if let Some(lp) = latency_pod {
+        params_vec.push(lp);
+    }
+    let dir_latency_pod = match spec.initial_direction_latency_pod_bytes.as_deref() {
+        Some(bytes) => Some(
+            spa::pod::Pod::from_bytes(bytes)
+                .ok_or_else(|| "invalid serialized SPA latency pod".to_owned())?,
+        ),
+        None => None,
+    };
+    if let Some(dlp) = dir_latency_pod {
+        params_vec.push(dlp);
+    }
     stream
-        .connect(spec.direction, None, spec.flags, &mut params)
+        .connect(spec.direction, None, spec.flags, &mut params_vec)
         .map_err(|err| format!("connect PipeWire stream: {err}"))?;
 
     let initial_node_id = stream.node_id();
@@ -611,6 +801,8 @@ impl NativeVirtualMic {
             sample_rate_hz,
             channels,
             pod_bytes,
+            initial_latency_pod_bytes: None,
+            initial_direction_latency_pod_bytes: None,
             props_kind: StreamPropsKind::VirtualMic {
                 node_name: node_name.to_owned(),
                 description: description.to_owned(),
@@ -648,6 +840,218 @@ impl NativeVirtualMic {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(bytes);
+        Ok(())
+    }
+
+    /// Cleanly stop the `PipeWire` loop and wait for its thread to exit.
+    pub async fn close(self) {
+        self.worker.close().await;
+    }
+}
+
+/// Cloneable handle for dynamically updating a [`NativeVirtualSink`]'s advertised
+/// `PipeWire` output latency from another task without interrupting `read_exact`.
+#[derive(Clone)]
+pub struct NativeVirtualSinkLatencyControl {
+    cmd_tx: Option<pw::channel::Sender<LoopCommand>>,
+    reported_latency_ms: Arc<AtomicU32>,
+    closed: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for NativeVirtualSinkLatencyControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeVirtualSinkLatencyControl")
+            .field(
+                "reported_latency_ms",
+                &self.reported_latency_ms.load(Ordering::Relaxed),
+            )
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeVirtualSinkLatencyControl {
+    /// Currently advertised output latency in milliseconds.
+    #[must_use]
+    pub fn reported_latency_ms(&self) -> u32 {
+        self.reported_latency_ms.load(Ordering::Acquire)
+    }
+
+    /// Dynamically update the advertised output latency (`SPA_PARAM_ProcessLatency` and
+    /// `SPA_PARAM_Latency` for `Direction::Input`) live without recreating the `PipeWire` stream.
+    ///
+    /// Note: `pipewire = "=0.10.1"` does not wrap `pw_stream_update_properties`, so the initial
+    /// `latency.internal.ns` node property stays fixed while both SPA latency parameters update
+    /// live and propagate to connected upstream playback streams.
+    pub fn set_reported_latency_ms(&self, latency_ms: u32) -> Result<(), AudioError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AudioError::Backend("PipeWire virtual sink closed".into()));
+        }
+        let tx = self
+            .cmd_tx
+            .as_ref()
+            .ok_or_else(|| AudioError::Backend("PipeWire virtual sink closed".into()))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        tx.send(LoopCommand::UpdateLatencyMs {
+            latency_ms,
+            reply: reply_tx,
+        })
+        .map_err(|_| AudioError::Backend("PipeWire main loop channel closed".into()))?;
+        match reply_rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(())) => {
+                self.reported_latency_ms
+                    .store(latency_ms, Ordering::Release);
+                Ok(())
+            }
+            Ok(Err(msg)) => Err(AudioError::Backend(msg)),
+            Err(err) => Err(AudioError::Backend(format!(
+                "PipeWire virtual sink latency update failed: {err}"
+            ))),
+        }
+    }
+}
+
+/// Native in-process `PipeWire` virtual headphone sink exposing a real OS `Audio/Sink`
+/// with dynamically adjustable output latency (`SPA_PARAM_ProcessLatency`) for lip-sync.
+pub struct NativeVirtualSink {
+    node_name: String,
+    node_id: u32,
+    reported_latency_ms: Arc<AtomicU32>,
+    ring: Arc<Mutex<PcmByteRing>>,
+    notify: Arc<Notify>,
+    closed: Arc<AtomicBool>,
+    worker: PipeWireThreadHandle,
+}
+
+impl fmt::Debug for NativeVirtualSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeVirtualSink")
+            .field("node_name", &self.node_name)
+            .field("node_id", &self.node_id)
+            .field(
+                "reported_latency_ms",
+                &self.reported_latency_ms.load(Ordering::Relaxed),
+            )
+            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeVirtualSink {
+    /// Spawn a native in-process `PipeWire` virtual headphone sink (`Audio/Sink`).
+    pub fn spawn(
+        node_name: &str,
+        description: &str,
+        sample_rate_hz: u32,
+        channels: u8,
+        initial_latency_ms: u32,
+    ) -> Result<Self, AudioError> {
+        validate_node_name(node_name)?;
+        let pod_bytes = build_audio_format_pod(sample_rate_hz, channels)?;
+        let latency_pod_bytes = build_process_latency_pod(initial_latency_ms)?;
+        let dir_latency_pod_bytes =
+            build_latency_pod(spa::utils::Direction::Input, initial_latency_ms)?;
+        let stride = frame_stride_bytes(channels);
+        let ring = Arc::new(Mutex::new(PcmByteRing::new(
+            ring_capacity_bytes(sample_rate_hz, channels),
+            stride,
+        )));
+        let notify = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let spec = StreamSpec {
+            thread_name: "io-fabric-pw-vsink",
+            stream_name: node_name.to_owned(),
+            direction: spa::utils::Direction::Input,
+            flags: pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+            sample_rate_hz,
+            channels,
+            pod_bytes,
+            initial_latency_pod_bytes: Some(latency_pod_bytes),
+            initial_direction_latency_pod_bytes: Some(dir_latency_pod_bytes),
+            props_kind: StreamPropsKind::VirtualSink {
+                node_name: node_name.to_owned(),
+                description: description.to_owned(),
+                initial_latency_ms,
+            },
+        };
+        let (node_id, worker) = spawn_pw_stream(
+            spec,
+            Arc::clone(&ring),
+            Arc::clone(&closed),
+            Some(Arc::clone(&notify)),
+        )?;
+        Ok(Self {
+            node_name: node_name.to_owned(),
+            node_id,
+            reported_latency_ms: Arc::new(AtomicU32::new(initial_latency_ms)),
+            ring,
+            notify,
+            closed,
+            worker,
+        })
+    }
+
+    /// `PipeWire` node name exposed to OS apps.
+    #[must_use]
+    pub fn node_name(&self) -> &str {
+        &self.node_name
+    }
+
+    /// `PipeWire` registry node ID assigned to this virtual sink.
+    #[must_use]
+    pub const fn node_id(&self) -> u32 {
+        self.node_id
+    }
+
+    /// Currently advertised output latency in milliseconds.
+    #[must_use]
+    pub fn reported_latency_ms(&self) -> u32 {
+        self.reported_latency_ms.load(Ordering::Acquire)
+    }
+
+    /// Return a cloneable handle for live latency updates while another task owns `read_exact`.
+    #[must_use]
+    pub fn latency_control(&self) -> NativeVirtualSinkLatencyControl {
+        NativeVirtualSinkLatencyControl {
+            cmd_tx: self.worker.clone_sender(),
+            reported_latency_ms: Arc::clone(&self.reported_latency_ms),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+
+    /// Dynamically update the advertised output latency (`SPA_PARAM_ProcessLatency` and
+    /// `SPA_PARAM_Latency` for `Direction::Input`) live without recreating the `PipeWire` stream.
+    ///
+    /// Note: `pipewire = "=0.10.1"` does not wrap `pw_stream_update_properties`, so the initial
+    /// `latency.internal.ns` node property stays fixed while both SPA latency parameters update
+    /// live and propagate to connected upstream playback streams.
+    pub fn set_reported_latency_ms(&self, latency_ms: u32) -> Result<(), AudioError> {
+        self.latency_control().set_reported_latency_ms(latency_ms)
+    }
+
+    /// Read exactly `buf.len()` bytes of raw interleaved `S16LE` PCM written by OS apps.
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), AudioError> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            // Register notification interest before locking the ring to avoid lost wakeups.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let copied = self
+                .ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_into(&mut buf[filled..]);
+            filled += copied;
+            if filled == buf.len() {
+                return Ok(());
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(AudioError::Backend("PipeWire virtual sink closed".into()));
+            }
+            notified.await;
+        }
         Ok(())
     }
 
@@ -701,6 +1105,8 @@ impl NativeAudioCapture {
             sample_rate_hz,
             channels,
             pod_bytes,
+            initial_latency_pod_bytes: None,
+            initial_direction_latency_pod_bytes: None,
             props_kind: StreamPropsKind::Capture {
                 target: target.map(str::to_owned),
                 capture_sink_monitor,
@@ -800,6 +1206,8 @@ impl NativeAudioPlayback {
             sample_rate_hz,
             channels,
             pod_bytes,
+            initial_latency_pod_bytes: None,
+            initial_direction_latency_pod_bytes: None,
             props_kind: StreamPropsKind::Playback {
                 target: target.map(str::to_owned),
             },
@@ -937,10 +1345,115 @@ mod tests {
         assert!(NativeVirtualMic::spawn("", "desc", 48_000, 1).is_err());
         assert!(NativeVirtualMic::spawn("io-fabric-mic", "desc", 0, 1).is_err());
         assert!(NativeVirtualMic::spawn("io-fabric-mic", "desc", 48_000, 0).is_err());
+        assert!(NativeVirtualSink::spawn("", "desc", 48_000, 2, 240).is_err());
+        assert!(NativeVirtualSink::spawn("io-fabric-headphones", "desc", 0, 2, 240).is_err());
+        assert!(NativeVirtualSink::spawn("io-fabric-headphones", "desc", 48_000, 0, 240).is_err());
         assert!(NativeAudioCapture::spawn(None, false, 0, 1).is_err());
         assert!(NativeAudioCapture::spawn(None, false, 48_000, 0).is_err());
         assert!(NativeAudioPlayback::spawn(None, 0, 2).is_err());
         assert!(NativeAudioPlayback::spawn(None, 48_000, 0).is_err());
+    }
+
+    #[test]
+    fn build_process_latency_pod_valid() {
+        let pod_bytes = build_process_latency_pod(240).expect("process latency pod");
+        let pod = spa::pod::Pod::from_bytes(&pod_bytes).expect("valid SPA pod");
+        assert_eq!(pod.type_(), spa::utils::SpaTypes::Object);
+        let obj = pod
+            .as_object()
+            .expect("process latency pod should be an object");
+        assert_eq!(obj.type_(), spa::utils::SpaTypes::ObjectParamProcessLatency);
+        assert_eq!(
+            obj.id(),
+            spa::utils::Id(spa::param::ParamType::ProcessLatency.as_raw())
+        );
+        let mut saw_quantum = None;
+        let mut saw_rate = None;
+        let mut saw_ns = None;
+        for prop in obj.props() {
+            match prop.key().0 {
+                spa::sys::SPA_PARAM_PROCESS_LATENCY_quantum => {
+                    saw_quantum = prop.value().get_float().ok();
+                }
+                spa::sys::SPA_PARAM_PROCESS_LATENCY_rate => {
+                    saw_rate = prop.value().get_int().ok();
+                }
+                spa::sys::SPA_PARAM_PROCESS_LATENCY_ns => {
+                    saw_ns = prop.value().get_long().ok();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(saw_quantum, Some(0.0));
+        assert_eq!(saw_rate, Some(0));
+        assert_eq!(saw_ns, Some(240_000_000));
+    }
+
+    #[test]
+    fn build_latency_pod_valid() {
+        let pod_bytes = build_latency_pod(spa::utils::Direction::Input, 240).expect("latency pod");
+        let pod = spa::pod::Pod::from_bytes(&pod_bytes).expect("valid SPA pod");
+        assert_eq!(pod.type_(), spa::utils::SpaTypes::Object);
+        let obj = pod.as_object().expect("latency pod should be an object");
+        assert_eq!(obj.type_(), spa::utils::SpaTypes::ObjectParamLatency);
+        assert_eq!(
+            obj.id(),
+            spa::utils::Id(spa::param::ParamType::Latency.as_raw())
+        );
+        let mut saw_dir = None;
+        let mut saw_min_ns = None;
+        let mut saw_max_ns = None;
+        for prop in obj.props() {
+            match prop.key().0 {
+                spa::sys::SPA_PARAM_LATENCY_direction => {
+                    saw_dir = prop.value().get_id().ok().map(|id| id.0);
+                }
+                spa::sys::SPA_PARAM_LATENCY_minNs => {
+                    saw_min_ns = prop.value().get_long().ok();
+                }
+                spa::sys::SPA_PARAM_LATENCY_maxNs => {
+                    saw_max_ns = prop.value().get_long().ok();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(saw_dir, Some(spa::utils::Direction::Input.as_raw()));
+        assert_eq!(saw_min_ns, Some(240_000_000));
+        assert_eq!(saw_max_ns, Some(240_000_000));
+    }
+
+    #[test]
+    fn virtual_sink_props_set_expected_pipewire_keys() {
+        assert_eq!(DEFAULT_VIRTUAL_SINK_LATENCY_MS, 240);
+        assert_eq!(DEFAULT_VIRTUAL_SINK_NODE_NAME, "io-fabric-headphones");
+        assert_eq!(DEFAULT_VIRTUAL_SINK_DESCRIPTION, "IO Fabric Headphones");
+
+        let stereo = build_virtual_sink_props(
+            DEFAULT_VIRTUAL_SINK_NODE_NAME,
+            DEFAULT_VIRTUAL_SINK_DESCRIPTION,
+            48_000,
+            2,
+            240,
+        );
+        assert_eq!(stereo.get(*pw::keys::MEDIA_TYPE), Some("Audio"));
+        assert_eq!(stereo.get(*pw::keys::MEDIA_CLASS), Some("Audio/Sink"));
+        assert_eq!(
+            stereo.get(*pw::keys::NODE_NAME),
+            Some("io-fabric-headphones")
+        );
+        assert_eq!(
+            stereo.get(*pw::keys::NODE_DESCRIPTION),
+            Some("IO Fabric Headphones")
+        );
+        assert_eq!(stereo.get(*pw::keys::NODE_LATENCY), Some("240/48000"));
+        assert_eq!(stereo.get(*pw::keys::NODE_VIRTUAL), Some("true"));
+        assert_eq!(stereo.get(*pw::keys::NODE_AUTOCONNECT), Some("false"));
+        assert_eq!(stereo.get("audio.position"), Some("FL,FR"));
+        assert_eq!(stereo.get("latency.internal.ns"), Some("240000000"));
+
+        let mono = build_virtual_sink_props("io-fabric-mono", "IO Fabric Mono", 48_000, 1, 120);
+        assert_eq!(mono.get("audio.position"), Some("MONO"));
+        assert_eq!(mono.get("latency.internal.ns"), Some("120000000"));
     }
 
     #[test]
@@ -1061,5 +1574,171 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_millis(50), cap.read_exact(&mut buf)).await;
         cap.close().await;
         vmic.close().await;
+    }
+
+    fn run_cli_stdout(program: &str, args: &[&str]) -> String {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("failed to run {program} {args:?}: {err}"));
+        assert!(
+            output.status.success(),
+            "{program} {args:?} failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn extract_pactl_sink_block(pactl_output: &str, node_name: &str) -> Option<String> {
+        let mut current = String::new();
+        let mut matches = false;
+        for line in pactl_output.lines() {
+            if line.starts_with("Sink #") {
+                if matches {
+                    return Some(current);
+                }
+                current.clear();
+                matches = false;
+            }
+            if line.trim() == format!("Name: {node_name}") {
+                matches = true;
+            }
+            current.push_str(line);
+            current.push('\n');
+        }
+        if matches { Some(current) } else { None }
+    }
+
+    fn assert_node_latency_ns(node_id: &str, expected_ns: i64) {
+        let dump = run_cli_stdout("pw-dump", &[node_id]);
+        assert!(
+            dump.contains("\"media.class\": \"Audio/Sink\""),
+            "expected Audio/Sink in pw-dump for node {node_id}:\n{dump}"
+        );
+        let proc_out = run_cli_stdout("pw-cli", &["enum-params", node_id, "ProcessLatency"]);
+        assert!(
+            proc_out.contains(&format!("Long {expected_ns}")),
+            "expected ProcessLatency ns={expected_ns} for node {node_id}:\n{proc_out}"
+        );
+        let lat_out = run_cli_stdout("pw-cli", &["enum-params", node_id, "Latency"]);
+        let input_block = lat_out
+            .split("Spa:Enum:Direction:Input")
+            .nth(1)
+            .and_then(|s| s.split("\n  Object:").next())
+            .unwrap_or_else(|| {
+                panic!("missing Direction:Input Latency block for node {node_id}:\n{lat_out}")
+            });
+        let expected_line = format!("Long {expected_ns}");
+        let ns_hits = input_block
+            .lines()
+            .filter(|line| line.trim() == expected_line)
+            .count();
+        assert_eq!(
+            ns_hits, 2,
+            "expected both minNs and maxNs to equal {expected_ns} in Latency(Input) for node {node_id}:\n{input_block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_pipewire_virtual_sink_latency_and_audio_smoke_test() {
+        if !pipewire_daemon_available() {
+            return;
+        }
+
+        let unique_name = format!("io-fabric-smoke-headphones-{}", std::process::id());
+        let mut sink =
+            NativeVirtualSink::spawn(&unique_name, "IO Fabric Smoke Headphones", 48_000, 2, 120)
+                .expect("spawn native PipeWire virtual sink");
+        assert_eq!(sink.node_name(), unique_name);
+        assert_ne!(sink.node_id(), spa::sys::SPA_ID_INVALID);
+        assert_eq!(sink.reported_latency_ms(), 120);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let node_id_str = sink.node_id().to_string();
+        assert_node_latency_ns(&node_id_str, 120_000_000);
+
+        if let Ok(pactl_out) = std::process::Command::new("pactl")
+            .args(["list", "sinks"])
+            .output()
+            && pactl_out.status.success()
+        {
+            let text = String::from_utf8_lossy(&pactl_out.stdout);
+            if let Some(block) = extract_pactl_sink_block(&text, &unique_name) {
+                assert!(
+                    block.contains("media.class = \"Audio/Sink\""),
+                    "expected Audio/Sink in pactl block:\n{block}"
+                );
+            }
+        }
+
+        // Update latency live without recreating the sink.
+        sink.set_reported_latency_ms(240)
+            .expect("update virtual sink reported latency to 240ms");
+        assert_eq!(sink.reported_latency_ms(), 240);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_node_latency_ns(&node_id_str, 240_000_000);
+
+        // Verify real stereo S16LE audio flows from NativeAudioPlayback into our virtual sink
+        // and that the 240 ms latency propagates upstream to the playback stream's Latency param.
+        let mut play = NativeAudioPlayback::spawn(Some(sink.node_name()), 48_000, 2)
+            .expect("spawn native playback targeting virtual sink");
+        let mut tone = Vec::with_capacity(240 * 4);
+        for i in 0..240_i16 {
+            let sample = if i % 2 == 0 { 8_000_i16 } else { -8_000_i16 };
+            tone.extend_from_slice(&sample.to_le_bytes());
+            tone.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut received_nonzero = false;
+        let mut read_buf = [0u8; 960];
+        for _ in 0..20 {
+            play.write_pcm(&tone)
+                .expect("write stereo tone to playback");
+            if let Ok(Ok(())) =
+                tokio::time::timeout(Duration::from_millis(50), sink.read_exact(&mut read_buf))
+                    .await
+                && read_buf.iter().any(|&b| b != 0)
+            {
+                received_nonzero = true;
+                break;
+            }
+        }
+        assert!(
+            received_nonzero,
+            "expected non-zero stereo PCM samples in NativeVirtualSink ({unique_name})"
+        );
+
+        let play_id_str = play.node_id().to_string();
+        let play_latency = run_cli_stdout("pw-cli", &["enum-params", &play_id_str, "Latency"]);
+        assert!(
+            play_latency.contains("Long 240000000"),
+            "expected 240ms latency propagated to connected playback node {play_id_str}:\n{play_latency}"
+        );
+
+        // Also verify LinuxVirtualSink wrapper dispatches to NativePipeWire and updates via latency_control().
+        let wrap_name = format!("io-fabric-wrap-headphones-{}", std::process::id());
+        let wrapped = crate::linux::LinuxVirtualSink::spawn(
+            &wrap_name,
+            "IO Fabric Wrapped Headphones",
+            48_000,
+            2,
+            180,
+        )
+        .await
+        .expect("spawn LinuxVirtualSink");
+        assert_eq!(
+            wrapped.backend(),
+            crate::linux::LinuxAudioBackend::NativePipeWire
+        );
+        assert_eq!(wrapped.reported_latency_ms(), 180);
+        let ctrl = wrapped.latency_control();
+        ctrl.set_reported_latency_ms(215)
+            .expect("update wrapped sink latency via latency_control");
+        assert_eq!(wrapped.reported_latency_ms(), 215);
+        assert_eq!(ctrl.reported_latency_ms(), 215);
+
+        wrapped.close().await;
+        play.close().await;
+        sink.close().await;
     }
 }
