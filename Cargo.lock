@@ -547,6 +547,8 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "io-fabric-protocol",
+ "objc2-core-audio",
+ "objc2-core-foundation",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

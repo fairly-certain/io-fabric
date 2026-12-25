@@ -392,6 +392,7 @@ impl FakeFabricClient {
                 policy: RoutingPolicy::FollowFocusUnlessBusy,
             }],
             pinned_rules: BTreeMap::new(),
+            active_call_clients: Vec::new(),
             active_leases: vec![],
         })
     }

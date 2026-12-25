@@ -6,18 +6,21 @@
 //! - Periodic & on-demand hot-plug peripheral discovery
 
 use crate::live::{LiveGainControl, LivePatchConfig, run_connected_session};
-use io_fabric_actuators::discover_local_manifest_full;
 #[cfg(target_os = "linux")]
 use io_fabric_actuators::{AudioWatchEvent, LinuxAudioWatcher};
+use io_fabric_actuators::{
+    CallActivitySnapshot, CallPinTracker, CallPinTransition, discover_local_manifest_full,
+    probe_local_call_activity,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use io_fabric_actuators::{discover_local_audio_endpoints, discover_local_bluetooth_devices};
 use io_fabric_arbiter::LeaseArbiter;
 use io_fabric_audio::AudioCodec as WireAudioCodec;
 use io_fabric_client::default_socket_path;
 use io_fabric_protocol::{
-    AudioCodec, CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus,
-    IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot, PeerLinkSpec,
-    PeerLinkState,
+    AudioCodec, CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus, EndpointId,
+    EndpointKind, IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot,
+    PeerLinkSpec, PeerLinkState, RoutingPolicy,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use io_fabric_protocol::{BluetoothDeviceInfo, EndpointDescriptor};
@@ -31,7 +34,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify};
@@ -53,11 +56,13 @@ pub(crate) struct DaemonConfig {
     pub(crate) accept_virtual_mic: bool,
     pub(crate) accept_capture_system_audio: bool,
     pub(crate) unfocused_duck_tenths_db: i16,
+    pub(crate) enable_call_watcher: bool,
 }
 
 struct ManagedPeer {
     snapshot: PeerLinkSnapshot,
     live_gain: LiveGainControl,
+    send_mic: bool,
     cancel: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
@@ -71,6 +76,10 @@ struct DaemonState {
     link_store: LinkStore,
     allowlist: Arc<RwLock<Vec<NodeFingerprint>>>,
     unfocused_duck_tenths_db: i16,
+    call_pin_tracker: CallPinTracker,
+    active_call_clients: Vec<String>,
+    os_call_busy_endpoints: Vec<(PeerId, EndpointId)>,
+    os_call_pinned_peer: Option<PeerId>,
     peers: BTreeMap<PeerId, ManagedPeer>,
     quic: Arc<QuicPeer>,
     shutdown: Arc<Notify>,
@@ -80,6 +89,14 @@ impl DaemonState {
     fn snapshot(&self) -> DaemonStatus {
         let trusted_peers = self.trust_store.load().unwrap_or_default();
         let peers = self.peers.values().map(|p| p.snapshot.clone()).collect();
+        let mut pinned_rules = self.arbiter.pinned_rules().clone();
+        if self.os_call_busy_endpoints.is_empty()
+            && let Some(peer) = &self.os_call_pinned_peer
+        {
+            pinned_rules
+                .entry("os-call".to_owned())
+                .or_insert_with(|| peer.clone());
+        }
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
             local_fingerprint: self.local_fingerprint.clone(),
@@ -89,9 +106,55 @@ impl DaemonState {
             peers,
             trusted_peers,
             rules: self.arbiter.rules().to_vec(),
-            pinned_rules: self.arbiter.pinned_rules().clone(),
+            pinned_rules,
+            active_call_clients: self.active_call_clients.clone(),
             active_leases: Vec::new(),
         }
+    }
+
+    fn is_self_mic_sending(&self) -> bool {
+        self.peers
+            .values()
+            .any(|p| p.send_mic && matches!(p.snapshot.state, PeerLinkState::Connected))
+    }
+
+    fn apply_call_activity_snapshot(
+        &mut self,
+        snapshot: &CallActivitySnapshot,
+        now: Instant,
+    ) -> CallPinTransition {
+        self.active_call_clients
+            .clone_from(&snapshot.active_clients);
+        let transition = self.call_pin_tracker.observe(snapshot, now);
+        match transition {
+            CallPinTransition::Pin => {
+                let focused = self.arbiter.focus_graph().focused().clone();
+                let mut targets = BTreeSet::new();
+                for rule in self.arbiter.rules() {
+                    if !matches!(rule.policy, RoutingPolicy::FollowFocusUnlessBusy) {
+                        continue;
+                    }
+                    for (peer, ep) in self.arbiter.resolve_endpoints(&rule.selector) {
+                        if ep.kind == EndpointKind::AudioIn {
+                            targets.insert((peer, ep.id.clone()));
+                        }
+                    }
+                }
+                for (peer, ep_id) in targets {
+                    self.arbiter.set_endpoint_busy(&peer, &ep_id, true);
+                    self.os_call_busy_endpoints.push((peer, ep_id));
+                }
+                self.os_call_pinned_peer = Some(focused);
+            }
+            CallPinTransition::Unpin => {
+                for (peer, ep_id) in std::mem::take(&mut self.os_call_busy_endpoints) {
+                    self.arbiter.set_endpoint_busy(&peer, &ep_id, false);
+                }
+                self.os_call_pinned_peer = None;
+            }
+            CallPinTransition::Unchanged => {}
+        }
+        transition
     }
 
     fn apply_local_manifest(&mut self, manifest: CapabilityManifest) {
@@ -197,6 +260,10 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         link_store,
         allowlist,
         unfocused_duck_tenths_db: cfg.unfocused_duck_tenths_db,
+        call_pin_tracker: CallPinTracker::with_default_hysteresis(),
+        active_call_clients: Vec::new(),
+        os_call_busy_endpoints: Vec::new(),
+        os_call_pinned_peer: None,
         peers: BTreeMap::new(),
         quic: Arc::clone(&quic),
         shutdown: Arc::clone(&shutdown),
@@ -219,6 +286,15 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     // 1. Event-driven / off-lock hot-plug local device watcher.
     let (watch_stop_tx, watch_stop_rx) = tokio::sync::oneshot::channel();
     let mut watch_task = spawn_local_device_watcher(Arc::clone(&state), watch_stop_rx);
+
+    // 1b. Lightweight off-lock OS call-activity watcher (auto-pin + hysteresis).
+    let call_watcher = if cfg.enable_call_watcher {
+        let (call_stop_tx, call_stop_rx) = tokio::sync::oneshot::channel();
+        let call_task = spawn_call_activity_watcher(Arc::clone(&state), call_stop_rx);
+        Some((call_stop_tx, call_task))
+    } else {
+        None
+    };
 
     // 2. Incoming QUIC peer acceptor loop.
     let accept_quic = Arc::clone(&quic);
@@ -266,6 +342,15 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         .is_err()
     {
         watch_task.abort();
+    }
+    if let Some((call_stop_tx, mut call_task)) = call_watcher {
+        let _ = call_stop_tx.send(());
+        if tokio::time::timeout(Duration::from_secs(3), &mut call_task)
+            .await
+            .is_err()
+        {
+            call_task.abort();
+        }
     }
     accept_task.abort();
     {
@@ -408,6 +493,7 @@ async fn handle_inbound_quic(
         ManagedPeer {
             snapshot,
             live_gain,
+            send_mic: false,
             cancel,
             task,
         },
@@ -456,6 +542,7 @@ fn install_supervised_peer_locked(
     };
 
     let quic = Arc::clone(&guard.quic);
+    let send_mic = spec.send_mic;
     let task = spawn_supervised_outbound(
         spec,
         Arc::clone(state),
@@ -468,6 +555,7 @@ fn install_supervised_peer_locked(
         ManagedPeer {
             snapshot,
             live_gain,
+            send_mic,
             cancel,
             task,
         },
@@ -769,8 +857,11 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -
                     message: e.to_string(),
                 };
             }
-            let pinned_peers: BTreeSet<PeerId> =
+            let mut pinned_peers: BTreeSet<PeerId> =
                 guard.arbiter.pinned_rules().values().cloned().collect();
+            if let Some(peer) = &guard.os_call_pinned_peer {
+                pinned_peers.insert(peer.clone());
+            }
             let duck_db = guard.unfocused_duck_tenths_db;
             let mut raised = Vec::new();
             let mut kept_pinned = Vec::new();
@@ -942,6 +1033,37 @@ async fn refresh_bluetooth_off_lock(state: &Arc<Mutex<DaemonState>>) {
     }
 }
 
+fn spawn_call_activity_watcher(
+    state: Arc<Mutex<DaemonState>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = tick.tick() => {
+                    let ignore_self = state.lock().await.is_self_mic_sending();
+                    let Ok(snapshot) = tokio::task::spawn_blocking(move || {
+                        probe_local_call_activity(ignore_self)
+                    })
+                    .await
+                    else {
+                        continue;
+                    };
+                    state
+                        .lock()
+                        .await
+                        .apply_call_activity_snapshot(&snapshot, Instant::now());
+                }
+            }
+        }
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn spawn_local_device_watcher(
     state: Arc<Mutex<DaemonState>>,
@@ -1076,9 +1198,7 @@ fn bind_private_unix_socket(path: &Path) -> Result<(UnixListener, SocketCleanupG
 mod tests {
     use super::*;
     use io_fabric_client::{FabricClient, UnixFabricClient};
-    use io_fabric_protocol::{
-        EndpointId, EndpointSelector, RouteRule, RoutingPolicy, TrustedPeerRecord,
-    };
+    use io_fabric_protocol::{EndpointSelector, RouteRule, TrustedPeerRecord};
 
     #[tokio::test]
     async fn daemon_ipc_roundtrip_via_thin_unix_fabric_client() {
@@ -1094,6 +1214,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            enable_call_watcher: false,
         };
 
         let server = tokio::spawn(async move { run_daemon(cfg).await });
@@ -1189,6 +1310,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            enable_call_watcher: false,
         };
         let server1 = tokio::spawn(async move { run_daemon(cfg1).await });
         wait_for_socket(&sock_path).await;
@@ -1255,6 +1377,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            enable_call_watcher: false,
         };
         let server2 = tokio::spawn(async move { run_daemon(cfg2).await });
         wait_for_socket(&sock_path).await;
@@ -1314,6 +1437,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            enable_call_watcher: false,
         }
     }
 
@@ -1592,5 +1716,325 @@ mod tests {
         peer_a_quic.close();
         server.await.unwrap().unwrap();
         assert!(!sock_path.exists());
+    }
+
+    fn make_test_daemon_state(cfg_dir: &Path, local_peer: PeerId) -> Arc<Mutex<DaemonState>> {
+        let quic = Arc::new(
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PeerPinPolicy::AnyMlDsa65Rpk).unwrap(),
+        );
+        let listen_addr = quic.local_addr().unwrap().to_string();
+        let local_manifest = CapabilityManifest {
+            peer_id: local_peer.clone(),
+            hostname: "local-test".to_owned(),
+            os: OsKind::Linux,
+            endpoints: Vec::new(),
+            bluetooth_devices: Vec::new(),
+        };
+        let mut arbiter = LeaseArbiter::new(local_peer);
+        arbiter.register_manifest(local_manifest.clone());
+        Arc::new(Mutex::new(DaemonState {
+            local_fingerprint: "0".repeat(64),
+            listen_addr,
+            local_manifest,
+            arbiter,
+            trust_store: TrustStore::in_dir(cfg_dir),
+            link_store: LinkStore::in_dir(cfg_dir),
+            allowlist: Arc::new(RwLock::new(Vec::new())),
+            unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            call_pin_tracker: CallPinTracker::with_default_hysteresis(),
+            active_call_clients: Vec::new(),
+            os_call_busy_endpoints: Vec::new(),
+            os_call_pinned_peer: None,
+            peers: BTreeMap::new(),
+            quic,
+            shutdown: Arc::new(Notify::new()),
+        }))
+    }
+
+    fn insert_test_peer(guard: &mut DaemonState, peer_id: PeerId) {
+        guard.arbiter.register_peer(peer_id.clone());
+        guard.peers.insert(
+            peer_id.clone(),
+            ManagedPeer {
+                snapshot: PeerLinkSnapshot {
+                    peer_id,
+                    remote_addr: "127.0.0.1:45454".to_owned(),
+                    fingerprint: None,
+                    state: PeerLinkState::Connected,
+                    rtt_ms: Some(1),
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    audio_queued_frames: 0,
+                    audio_underruns: 0,
+                    audio_overruns: 0,
+                    audio_deadman: 0,
+                    mic_queued_frames: 0,
+                    mic_underruns: 0,
+                    mic_deadman: 0,
+                    gain_tenths_db: 0,
+                    remote_manifest: None,
+                },
+                live_gain: LiveGainControl::new(0),
+                send_mic: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                task: tokio::spawn(std::future::pending()),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn call_activity_autopins_follow_focus_rule_with_hysteresis_and_releases() {
+        use io_fabric_protocol::{EndpointDescriptor, EndpointDirection};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let peer_a = PeerId::new("peer-a").unwrap();
+        let peer_b = PeerId::new("peer-b").unwrap();
+        let mic_id = EndpointId::new("mic-1").unwrap();
+        let state = make_test_daemon_state(tmp.path(), peer_a.clone());
+
+        {
+            let mut guard = state.lock().await;
+            insert_test_peer(&mut guard, peer_a.clone());
+            insert_test_peer(&mut guard, peer_b.clone());
+            guard.arbiter.register_manifest(CapabilityManifest {
+                peer_id: peer_a.clone(),
+                hostname: "peer-a.local".to_owned(),
+                os: OsKind::MacOs,
+                endpoints: vec![EndpointDescriptor {
+                    id: mic_id.clone(),
+                    label: "Call Mic".to_owned(),
+                    kind: EndpointKind::AudioIn,
+                    direction: EndpointDirection::Source,
+                    supports_virtual_injection: false,
+                    audio_format: None,
+                    bluetooth_mac: None,
+                    tags: Vec::new(),
+                    is_default: true,
+                }],
+                bluetooth_devices: Vec::new(),
+            });
+            guard.arbiter.set_rule(RouteRule {
+                rule_id: "call-mic".to_owned(),
+                selector: EndpointSelector::exact(peer_a.clone(), mic_id),
+                policy: RoutingPolicy::FollowFocusUnlessBusy,
+            });
+            guard.arbiter.focus_peer(&peer_a, None).unwrap();
+        }
+
+        let t0 = Instant::now();
+        let zoom_active = CallActivitySnapshot {
+            mic_in_use: true,
+            active_clients: vec!["Zoom".to_owned()],
+        };
+        let idle = CallActivitySnapshot {
+            mic_in_use: false,
+            active_clients: Vec::new(),
+        };
+
+        // Call starts -> pins call-mic to peer-a.
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&zoom_active, t0),
+                CallPinTransition::Pin
+            );
+            let status = guard.snapshot();
+            assert_eq!(status.active_call_clients, vec!["Zoom".to_owned()]);
+            assert_eq!(status.pinned_rules.get("call-mic"), Some(&peer_a));
+        }
+
+        let ack = dispatch_request(
+            DaemonRequest::FocusPeer {
+                peer_id: peer_b.clone(),
+            },
+            &state,
+        )
+        .await;
+        match ack {
+            DaemonResponse::Ack { message } => {
+                assert!(
+                    message.contains("kept peer-a pinned at 0.0 dB"),
+                    "unexpected ack: {message}"
+                );
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.peers.get(&peer_a).unwrap().snapshot.gain_tenths_db, 0);
+            assert_eq!(guard.peers.get(&peer_b).unwrap().snapshot.gain_tenths_db, 0);
+        }
+
+        // Hysteresis holds pin at +1.0s and +2.5s.
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&idle, t0 + Duration::from_secs(1)),
+                CallPinTransition::Unchanged
+            );
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&idle, t0 + Duration::from_millis(2500)),
+                CallPinTransition::Unchanged
+            );
+            assert_eq!(guard.snapshot().pinned_rules.get("call-mic"), Some(&peer_a));
+        }
+        let _ = dispatch_request(
+            DaemonRequest::FocusPeer {
+                peer_id: peer_b.clone(),
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .peers
+                .get(&peer_a)
+                .unwrap()
+                .snapshot
+                .gain_tenths_db,
+            0
+        );
+
+        // Brief unmute resets hysteresis and keeps pin.
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&zoom_active, t0 + Duration::from_millis(2800)),
+                CallPinTransition::Unchanged
+            );
+            // Call ends at t0 + 5s, unpins after >= 3s hysteresis at t0 + 8.1s.
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&idle, t0 + Duration::from_secs(5)),
+                CallPinTransition::Unchanged
+            );
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&idle, t0 + Duration::from_millis(8100)),
+                CallPinTransition::Unpin
+            );
+            let status = guard.snapshot();
+            assert!(!status.pinned_rules.contains_key("call-mic"));
+            assert_eq!(status.active_call_clients, Vec::<String>::new());
+        }
+
+        // After unpin, FocusPeer to peer-b ducks peer-a to -6.0 dB.
+        let ack2 = dispatch_request(DaemonRequest::FocusPeer { peer_id: peer_b }, &state).await;
+        match ack2 {
+            DaemonResponse::Ack { message } => {
+                assert!(
+                    message.contains("ducked peer-a to -6.0 dB"),
+                    "unexpected ack: {message}"
+                );
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        let mut guard = state.lock().await;
+        assert_eq!(
+            guard.peers.get(&peer_a).unwrap().snapshot.gain_tenths_db,
+            -60
+        );
+        for (_, peer) in std::mem::take(&mut guard.peers) {
+            peer.task.abort();
+        }
+        guard.quic.close();
+    }
+
+    #[tokio::test]
+    async fn call_activity_zero_config_autopins_focused_peer_and_releases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer_a = PeerId::new("peer-a").unwrap();
+        let peer_b = PeerId::new("peer-b").unwrap();
+        let state = make_test_daemon_state(tmp.path(), peer_a.clone());
+
+        {
+            let mut guard = state.lock().await;
+            insert_test_peer(&mut guard, peer_a.clone());
+            insert_test_peer(&mut guard, peer_b.clone());
+            guard.arbiter.focus_peer(&peer_a, None).unwrap();
+        }
+
+        let t0 = Instant::now();
+        let chrome_active = CallActivitySnapshot {
+            mic_in_use: true,
+            active_clients: vec!["Google Chrome".to_owned()],
+        };
+        let idle = CallActivitySnapshot {
+            mic_in_use: false,
+            active_clients: Vec::new(),
+        };
+
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&chrome_active, t0),
+                CallPinTransition::Pin
+            );
+            let status = guard.snapshot();
+            assert_eq!(status.pinned_rules.get("os-call"), Some(&peer_a));
+            assert_eq!(status.active_call_clients, vec!["Google Chrome".to_owned()]);
+        }
+
+        let ack = dispatch_request(
+            DaemonRequest::FocusPeer {
+                peer_id: peer_b.clone(),
+            },
+            &state,
+        )
+        .await;
+        match ack {
+            DaemonResponse::Ack { message } => {
+                assert!(
+                    message.contains("kept peer-a pinned at 0.0 dB"),
+                    "unexpected ack: {message}"
+                );
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .peers
+                .get(&peer_a)
+                .unwrap()
+                .snapshot
+                .gain_tenths_db,
+            0
+        );
+
+        // Release after >= 3s hysteresis.
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&idle, t0 + Duration::from_secs(1)),
+                CallPinTransition::Unchanged
+            );
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&idle, t0 + Duration::from_millis(4100)),
+                CallPinTransition::Unpin
+            );
+            assert!(!guard.snapshot().pinned_rules.contains_key("os-call"));
+        }
+
+        let ack2 = dispatch_request(DaemonRequest::FocusPeer { peer_id: peer_b }, &state).await;
+        match ack2 {
+            DaemonResponse::Ack { message } => {
+                assert!(
+                    message.contains("ducked peer-a to -6.0 dB"),
+                    "unexpected ack: {message}"
+                );
+            }
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        let mut guard = state.lock().await;
+        assert_eq!(
+            guard.peers.get(&peer_a).unwrap().snapshot.gain_tenths_db,
+            -60
+        );
+        for (_, peer) in std::mem::take(&mut guard.peers) {
+            peer.task.abort();
+        }
+        guard.quic.close();
     }
 }

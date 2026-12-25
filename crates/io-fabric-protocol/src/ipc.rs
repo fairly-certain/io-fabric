@@ -124,6 +124,8 @@ pub struct DaemonStatus {
     pub trusted_peers: Vec<TrustedPeerRecord>,
     pub rules: Vec<RouteRule>,
     pub pinned_rules: BTreeMap<String, PeerId>,
+    #[serde(default)]
+    pub active_call_clients: Vec<String>,
     pub active_leases: Vec<ActiveLease>,
 }
 

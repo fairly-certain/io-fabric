@@ -336,6 +336,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 accept_virtual_mic: virtual_mic,
                 accept_capture_system_audio: capture_system_audio,
                 unfocused_duck_tenths_db,
+                enable_call_watcher: true,
             })
             .await
         }
@@ -358,6 +359,17 @@ async fn run(cli: Cli) -> Result<(), String> {
                     status.local_manifest.endpoints.len()
                 );
                 println!("  Focused:     {}", status.focused_peer);
+                if !status.active_call_clients.is_empty() {
+                    println!("  Active call: {}", status.active_call_clients.join(", "));
+                }
+                if !status.pinned_rules.is_empty() {
+                    let entries: Vec<String> = status
+                        .pinned_rules
+                        .iter()
+                        .map(|(rule, peer)| format!("{rule}={peer}"))
+                        .collect();
+                    println!("  Pinned:      {}", entries.join(", "));
+                }
                 println!("  Trusted:     {} peer(s)", status.trusted_peers.len());
                 println!("  Live links:  {}", status.peers.len());
                 for p in &status.peers {
