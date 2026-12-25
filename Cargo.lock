@@ -459,10 +459,12 @@ dependencies = [
 name = "io-fabric-actuators"
 version = "0.1.0"
 dependencies = [
+ "cpal",
  "io-fabric-protocol",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -496,6 +498,7 @@ dependencies = [
  "io-fabric-client",
  "io-fabric-protocol",
  "io-fabric-transport",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

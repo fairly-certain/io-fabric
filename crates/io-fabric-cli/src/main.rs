@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bench;
 mod daemon;
 mod live;
 
@@ -164,6 +165,15 @@ enum Command {
         connect: SocketAddr,
         #[command(flatten)]
         audio: LiveAudioArgs,
+    },
+    /// Run repeatable DSP, `ML-DSA-65` QUIC loopback, and local discovery benchmarks.
+    Bench {
+        /// Emit structured JSON benchmark report.
+        #[arg(long)]
+        json: bool,
+        /// Simulated DSP sweep duration and QUIC frame budget in milliseconds.
+        #[arg(long, default_value_t = 1500)]
+        duration_ms: u64,
     },
     /// Simulate a 3-device desk (Linux <-> Mac with `FreeBuds` 7i <-> iPad) across all 3 handoff tiers.
     Sim {
@@ -330,6 +340,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Serve { bind, audio } => run_serve(bind, audio.into()).await,
         Command::Patch { connect, audio } => run_patch(connect, audio.into()).await,
+        Command::Bench { json, duration_ms } => bench::run_bench(json, duration_ms).await,
         Command::Sim { json } => run_desk_sim(json),
         Command::BtPlan {
             from,

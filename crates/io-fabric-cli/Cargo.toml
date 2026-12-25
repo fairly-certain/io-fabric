@@ -19,6 +19,7 @@ io-fabric-audio = { path = "../io-fabric-audio" }
 io-fabric-client = { path = "../io-fabric-client" }
 io-fabric-protocol = { path = "../io-fabric-protocol" }
 io-fabric-transport = { path = "../io-fabric-transport" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
