@@ -12,6 +12,7 @@ pipewire-native = ["dep:pipewire"]
 
 [dependencies]
 bytes.workspace = true
+rtrb.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

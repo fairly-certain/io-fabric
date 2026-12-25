@@ -1,0 +1,1310 @@
+//! Lock-free, wait-free real-time SPSC audio pipelines backed by `rtrb`.
+//!
+//! Provides:
+//! - [`LockFreeAudioInput`], [`LockFreeAudioOutput`], [`LockFreeAudioControl`], and
+//!   [`lock_free_audio_pair`]: zero-mutex, zero-allocation playback pipeline with asymmetric
+//!   inter-arrival jitter EMA, adaptive PI target tracking (15 ms Ethernet floor to 35 ms
+//!   Wi-Fi ceiling), continuous-phase Catmull-Rom cubic ASRC (±0.3% / ±3000 ppm cap),
+//!   DTX keepalive handling, deadman silence, and immediate revocation.
+//! - [`LockFreeMicInput`], [`LockFreeMicOutput`], and [`lock_free_mic_pair`]: zero-mutex,
+//!   zero-allocation capture ring with continuous linear mono downmix/resampling.
+
+use crate::ring::{DEFAULT_FRAME_SAMPLES, PLAYBACK_DEADMAN_MS, RingStats};
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// Sentinel stored in `AudioRtShared::last_push_ms` when no packet has arrived or after revoke.
+const NO_PUSH_SENTINEL: u64 = u64::MAX;
+
+/// Pre-allocated scratch buffer capacity in frames for zero-alloc callback channel conversion.
+const SCRATCH_FRAMES: usize = 4_096;
+
+/// Minimum deadman timeout in milliseconds while actively receiving DTX silence keepalives.
+const DTX_DEADMAN_FLOOR_MS: u64 = 1_500;
+
+/// Configuration for the lock-free adaptive PI jitter buffer and cubic ASRC controller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveJitterConfig {
+    /// Low-latency target floor in milliseconds (Ethernet baseline).
+    pub min_target_ms: u32,
+    /// Upper target ceiling in milliseconds (Wi-Fi jitter absorption).
+    pub max_target_ms: u32,
+    /// Maximum ring buffer capacity in milliseconds.
+    pub max_ms: u32,
+    /// Silence deadman timeout in milliseconds for active streams.
+    pub deadman_ms: u64,
+    /// Maximum fractional ASRC rate adjustment (e.g. `0.003` = ±3000 ppm = ±0.3%).
+    pub max_rate_adjust: f64,
+    /// Proportional gain on normalized fill error.
+    pub kp: f64,
+    /// Integral gain on normalized fill error (anti-windup clamped to ±`max_rate_adjust * 0.5`).
+    pub ki: f64,
+    /// Expected inter-packet arrival interval in milliseconds (default `5.0`).
+    pub expected_packet_interval_ms: f64,
+}
+
+impl Default for AdaptiveJitterConfig {
+    fn default() -> Self {
+        Self {
+            min_target_ms: 15,
+            max_target_ms: 35,
+            max_ms: 140,
+            deadman_ms: PLAYBACK_DEADMAN_MS,
+            max_rate_adjust: 0.003,
+            kp: 0.0018,
+            ki: 0.00035,
+            expected_packet_interval_ms: 5.0,
+        }
+    }
+}
+
+/// Live telemetry snapshot from the lock-free real-time playback ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtRingStats {
+    /// Core ring counters compatible with [`RingStats`].
+    pub base: RingStats,
+    /// Current inter-arrival jitter EMA in microseconds.
+    pub jitter_ema_us: u32,
+    /// Current ASRC fractional rate adjustment in parts per million (ppm).
+    pub rate_ppm_offset: i32,
+    /// Whether the sender is currently signalling DTX silence via keepalives.
+    pub dtx_silent: bool,
+}
+
+#[derive(Debug)]
+struct AudioRtShared {
+    queued_frames: AtomicUsize,
+    target_frames: AtomicUsize,
+    underruns: AtomicU64,
+    overruns: AtomicU64,
+    out_of_order_dropped: AtomicU64,
+    deadman_silenced: AtomicU64,
+    revoked: AtomicBool,
+    dtx_silent: AtomicBool,
+    jitter_us_ema: AtomicU32,
+    rate_ppm_offset: AtomicI32,
+    last_push_ms: AtomicU64,
+}
+
+impl AudioRtShared {
+    fn new(initial_target_frames: usize) -> Self {
+        Self {
+            queued_frames: AtomicUsize::new(0),
+            target_frames: AtomicUsize::new(initial_target_frames),
+            underruns: AtomicU64::new(0),
+            overruns: AtomicU64::new(0),
+            out_of_order_dropped: AtomicU64::new(0),
+            deadman_silenced: AtomicU64::new(0),
+            revoked: AtomicBool::new(false),
+            dtx_silent: AtomicBool::new(false),
+            jitter_us_ema: AtomicU32::new(0),
+            rate_ppm_offset: AtomicI32::new(0),
+            last_push_ms: AtomicU64::new(NO_PUSH_SENTINEL),
+        }
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.last_push_ms.store(NO_PUSH_SENTINEL, Ordering::Release);
+        self.dtx_silent.store(false, Ordering::Release);
+        self.queued_frames.store(0, Ordering::Release);
+        self.rate_ppm_offset.store(0, Ordering::Release);
+    }
+
+    fn rt_stats(&self) -> RtRingStats {
+        RtRingStats {
+            base: RingStats {
+                queued_frames: self.queued_frames.load(Ordering::Relaxed),
+                target_frames: self.target_frames.load(Ordering::Relaxed),
+                underruns: self.underruns.load(Ordering::Relaxed),
+                overruns: self.overruns.load(Ordering::Relaxed),
+                out_of_order_dropped: self.out_of_order_dropped.load(Ordering::Relaxed),
+                deadman_silenced: self.deadman_silenced.load(Ordering::Relaxed),
+                revoked: self.revoked.load(Ordering::Acquire),
+            },
+            jitter_ema_us: self.jitter_us_ema.load(Ordering::Relaxed),
+            rate_ppm_offset: self.rate_ppm_offset.load(Ordering::Relaxed),
+            dtx_silent: self.dtx_silent.load(Ordering::Acquire),
+        }
+    }
+
+    fn ring_stats(&self) -> RingStats {
+        self.rt_stats().base
+    }
+}
+
+/// Lock-free atomic handle for revoking and observing a [`lock_free_audio_pair`].
+#[derive(Clone, Debug)]
+pub struct LockFreeAudioControl {
+    shared: Arc<AudioRtShared>,
+}
+
+impl LockFreeAudioControl {
+    /// Immediately mark the playback ring as revoked so output zeroes on the next callback.
+    pub fn revoke(&self) {
+        self.shared.revoke();
+    }
+
+    /// Snapshot full real-time playback telemetry.
+    pub fn stats(&self) -> RtRingStats {
+        self.shared.rt_stats()
+    }
+
+    /// Snapshot base [`RingStats`] counters.
+    pub fn ring_stats(&self) -> RingStats {
+        self.shared.ring_stats()
+    }
+}
+
+/// Producer endpoint of the lock-free playback ring (owned by the network/demux thread).
+pub struct LockFreeAudioInput {
+    producer: Producer<i16>,
+    shared: Arc<AudioRtShared>,
+    channels: usize,
+    capacity_samples: usize,
+    last_seq: Option<u32>,
+    last_arrival_us: Option<u64>,
+    jitter_ema_us: f64,
+    expected_interval_us: f64,
+}
+
+impl fmt::Debug for LockFreeAudioInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockFreeAudioInput")
+            .field("channels", &self.channels)
+            .field("capacity_samples", &self.capacity_samples)
+            .field("last_seq", &self.last_seq)
+            .field("jitter_ema_us", &self.jitter_ema_us)
+            .field("revoked", &self.shared.revoked.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl LockFreeAudioInput {
+    /// Push sequenced interleaved little-endian S16LE bytes stamped in milliseconds.
+    pub fn push_sequenced_s16le_bytes(&mut self, seq: u32, bytes: &[u8], now_ms: u64) {
+        self.push_sequenced_s16le_bytes_us(seq, bytes, now_ms.saturating_mul(1_000));
+    }
+
+    /// Push sequenced interleaved little-endian S16LE bytes stamped in microseconds.
+    ///
+    /// Drops duplicate or stale out-of-order packets, updates the asymmetric inter-arrival
+    /// jitter EMA on consecutive sequence numbers (`diff == 1`), clears DTX silence, and
+    /// writes whole channel-aligned frames into the SPSC ring without blocking.
+    pub fn push_sequenced_s16le_bytes_us(&mut self, seq: u32, bytes: &[u8], now_us: u64) {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(diff) = self.accept_seq(seq) else {
+            return;
+        };
+
+        if diff == 1
+            && let Some(prev_us) = self.last_arrival_us
+        {
+            let delta_us = now_us.saturating_sub(prev_us);
+            let dev_us = (delta_us as f64 - self.expected_interval_us).abs();
+            let alpha = if dev_us > self.jitter_ema_us {
+                0.25
+            } else {
+                0.04
+            };
+            self.jitter_ema_us += alpha * (dev_us - self.jitter_ema_us);
+            self.shared.jitter_us_ema.store(
+                self.jitter_ema_us.round().max(0.0) as u32,
+                Ordering::Relaxed,
+            );
+        }
+        self.last_arrival_us = Some(now_us);
+
+        let sample_count = bytes.len() / 2;
+        let frame_count = sample_count / self.channels;
+        if frame_count == 0 {
+            return;
+        }
+
+        let stamp_ms = now_us / 1_000;
+        self.shared.dtx_silent.store(false, Ordering::Release);
+
+        let avail_slots = self.producer.slots();
+        let max_frames_fit = avail_slots / self.channels;
+        let frames_to_write = frame_count.min(max_frames_fit);
+        if frames_to_write < frame_count {
+            self.shared.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let samples_to_write = frames_to_write * self.channels;
+        if samples_to_write > 0
+            && let Ok(chunk) = self.producer.write_chunk_uninit(samples_to_write)
+        {
+            let iter = bytes[..samples_to_write * 2]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| i16::from_le_bytes(pair));
+            chunk.fill_from_iter(iter);
+        }
+
+        self.shared.last_push_ms.store(stamp_ms, Ordering::Release);
+        self.update_queued_frames();
+    }
+
+    /// Directly push interleaved `i16` samples (for decoded or PLC frames) without byte encoding.
+    pub fn push_s16le_samples(&mut self, samples: &[i16], now_ms: u64) {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let frame_count = samples.len() / self.channels;
+        if frame_count == 0 {
+            return;
+        }
+
+        self.shared.dtx_silent.store(false, Ordering::Release);
+
+        let avail_slots = self.producer.slots();
+        let max_frames_fit = avail_slots / self.channels;
+        let frames_to_write = frame_count.min(max_frames_fit);
+        if frames_to_write < frame_count {
+            self.shared.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let samples_to_write = frames_to_write * self.channels;
+        if samples_to_write > 0
+            && let Ok(chunk) = self.producer.write_chunk_uninit(samples_to_write)
+        {
+            chunk.fill_from_iter(samples[..samples_to_write].iter().copied());
+        }
+
+        self.shared.last_push_ms.store(now_ms, Ordering::Release);
+        self.update_queued_frames();
+    }
+
+    /// Push sequenced interleaved `i16` samples (e.g. decoded `IMA-ADPCM` or `PCM16`),
+    /// updating sequence tracking and the asymmetric inter-arrival jitter EMA.
+    pub fn push_sequenced_s16le_samples(&mut self, seq: u32, samples: &[i16], now_ms: u64) {
+        self.push_sequenced_s16le_samples_us(seq, samples, now_ms.saturating_mul(1_000));
+    }
+
+    /// Push sequenced interleaved `i16` samples stamped in microseconds.
+    pub fn push_sequenced_s16le_samples_us(&mut self, seq: u32, samples: &[i16], now_us: u64) {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(diff) = self.accept_seq(seq) else {
+            return;
+        };
+
+        if diff == 1
+            && let Some(prev_us) = self.last_arrival_us
+        {
+            let delta_us = now_us.saturating_sub(prev_us);
+            let dev_us = (delta_us as f64 - self.expected_interval_us).abs();
+            let alpha = if dev_us > self.jitter_ema_us {
+                0.25
+            } else {
+                0.04
+            };
+            self.jitter_ema_us += alpha * (dev_us - self.jitter_ema_us);
+            self.shared.jitter_us_ema.store(
+                self.jitter_ema_us.round().max(0.0) as u32,
+                Ordering::Relaxed,
+            );
+        }
+        self.last_arrival_us = Some(now_us);
+
+        self.push_s16le_samples(samples, now_us / 1_000);
+    }
+
+    /// Record a sequenced DTX silence keepalive without corrupting the jitter EMA.
+    pub fn push_dtx_keepalive(&mut self, seq: u32, now_ms: u64) {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if self.accept_seq(seq).is_none() {
+            return;
+        }
+        self.shared.dtx_silent.store(true, Ordering::Release);
+        self.shared.last_push_ms.store(now_ms, Ordering::Release);
+        self.last_arrival_us = None;
+    }
+
+    /// Immediately mark the playback ring as revoked.
+    pub fn revoke(&self) {
+        self.shared.revoke();
+    }
+
+    /// Snapshot full real-time playback telemetry.
+    pub fn stats(&self) -> RtRingStats {
+        self.shared.rt_stats()
+    }
+
+    /// Snapshot base [`RingStats`] counters.
+    pub fn ring_stats(&self) -> RingStats {
+        self.shared.ring_stats()
+    }
+
+    /// Clone a lock-free atomic control handle for external revocation or telemetry polling.
+    pub fn control(&self) -> LockFreeAudioControl {
+        LockFreeAudioControl {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    fn accept_seq(&mut self, seq: u32) -> Option<u32> {
+        if let Some(prev) = self.last_seq {
+            let diff = seq.wrapping_sub(prev);
+            if diff == 0 || diff > 0x8000_0000 {
+                self.shared
+                    .out_of_order_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            self.last_seq = Some(seq);
+            Some(diff)
+        } else {
+            self.last_seq = Some(seq);
+            Some(1)
+        }
+    }
+
+    fn update_queued_frames(&self) {
+        let queued_samples = self.capacity_samples.saturating_sub(self.producer.slots());
+        self.shared
+            .queued_frames
+            .store(queued_samples / self.channels, Ordering::Relaxed);
+    }
+}
+
+/// Consumer endpoint of the lock-free playback ring (owned exclusively by the RT audio callback).
+pub struct LockFreeAudioOutput {
+    consumer: Consumer<i16>,
+    shared: Arc<AudioRtShared>,
+    channels: usize,
+    in_sample_rate_hz: u32,
+    out_sample_rate_hz: u32,
+    in_frames_per_ms: f64,
+    base_step: f64,
+    config: AdaptiveJitterConfig,
+    /// Fixed 4-frame sliding history `[f0, f1, f2, f3]` for Catmull-Rom cubic interpolation.
+    hist: Vec<f32>,
+    hist_len: usize,
+    /// Continuous fractional position in `[0.0, 1.0)` between `f1` and `f2`.
+    frac_pos: f64,
+    /// Last emitted sample per channel for click-free exponential decay to silence.
+    last_out: Vec<f32>,
+    primed: bool,
+    pi_integral: f64,
+    smoothed_target_frames: f64,
+    /// Pre-allocated scratch buffer for zero-allocation channel conversion.
+    scratch: Vec<f32>,
+}
+
+impl fmt::Debug for LockFreeAudioOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockFreeAudioOutput")
+            .field("channels", &self.channels)
+            .field("in_sample_rate_hz", &self.in_sample_rate_hz)
+            .field("out_sample_rate_hz", &self.out_sample_rate_hz)
+            .field("hist_len", &self.hist_len)
+            .field("primed", &self.primed)
+            .field("smoothed_target_frames", &self.smoothed_target_frames)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LockFreeAudioOutput {
+    /// Pull interleaved `f32` samples scaled by `gain` with adaptive PI jitter tracking and
+    /// continuous-phase Catmull-Rom cubic ASRC. Performs zero mutex locks and zero heap allocations.
+    pub fn pull_f32_scaled(&mut self, out: &mut [f32], gain: f32, now_ms: u64) {
+        let ch = self.channels;
+        let out_frames = out.len() / ch;
+        if out_frames == 0 {
+            return;
+        }
+
+        if self.shared.revoked.load(Ordering::Acquire) {
+            self.drain_and_reset();
+            self.last_out.fill(0.0);
+            self.shared.queued_frames.store(0, Ordering::Release);
+            self.shared.rate_ppm_offset.store(0, Ordering::Release);
+            out.fill(0.0);
+            return;
+        }
+
+        let dtx_silent = self.shared.dtx_silent.load(Ordering::Acquire);
+        let last_push = self.shared.last_push_ms.load(Ordering::Acquire);
+        if last_push != NO_PUSH_SENTINEL {
+            let effective_deadman = if dtx_silent {
+                self.config.deadman_ms.max(DTX_DEADMAN_FLOOR_MS)
+            } else {
+                self.config.deadman_ms
+            };
+            if now_ms.saturating_sub(last_push) > effective_deadman {
+                self.drain_and_reset();
+                self.shared.queued_frames.store(0, Ordering::Relaxed);
+                self.shared.rate_ppm_offset.store(0, Ordering::Relaxed);
+                self.shared.deadman_silenced.fetch_add(1, Ordering::Relaxed);
+                self.fade_to_silence_f32(out);
+                return;
+            }
+        }
+
+        // Update smoothly slewed adaptive target from inter-arrival jitter EMA.
+        let jitter_ms = f64::from(self.shared.jitter_us_ema.load(Ordering::Relaxed)) / 1_000.0;
+        let min_ms = f64::from(self.config.min_target_ms);
+        let max_ms = f64::from(self.config.max_target_ms).max(min_ms);
+        let desired_target_ms = (min_ms + 2.0 * jitter_ms).clamp(min_ms, max_ms);
+        let desired_target_frames = (desired_target_ms * self.in_frames_per_ms).max(4.0);
+        self.smoothed_target_frames += 0.05 * (desired_target_frames - self.smoothed_target_frames);
+        let target_frames = self.smoothed_target_frames.round().max(4.0) as usize;
+        self.shared
+            .target_frames
+            .store(target_frames, Ordering::Relaxed);
+
+        let avail_frames = self.consumer.slots() / ch + self.buffered_ahead_frames();
+        self.shared
+            .queued_frames
+            .store(avail_frames, Ordering::Relaxed);
+
+        if !self.primed {
+            if avail_frames < target_frames {
+                self.pi_integral = 0.0;
+                self.shared.rate_ppm_offset.store(0, Ordering::Relaxed);
+                self.fade_to_silence_f32(out);
+                return;
+            }
+            if !self.prime_history() {
+                self.fade_to_silence_f32(out);
+                return;
+            }
+            self.primed = true;
+        }
+
+        self.top_up_history();
+        if self.hist_len < 3 {
+            if !dtx_silent {
+                self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            self.reset_playback_state();
+            self.fade_to_silence_f32(out);
+            return;
+        }
+
+        // Adaptive PI rate controller with anti-windup clamp.
+        let denom = self.smoothed_target_frames.max(1.0);
+        let err = (avail_frames as f64 - self.smoothed_target_frames) / denom;
+        let dt_secs = out_frames as f64 / f64::from(self.out_sample_rate_hz);
+        let max_rate = self.config.max_rate_adjust.max(0.0);
+        if self.config.ki > 0.0 && max_rate > 0.0 {
+            let max_integral = (max_rate * 0.5) / self.config.ki;
+            self.pi_integral =
+                (self.pi_integral + err * dt_secs).clamp(-max_integral, max_integral);
+        } else {
+            self.pi_integral = 0.0;
+        }
+        let adjust =
+            (self.config.kp * err + self.config.ki * self.pi_integral).clamp(-max_rate, max_rate);
+        let ppm = (adjust * 1_000_000.0).round() as i32;
+        self.shared.rate_ppm_offset.store(ppm, Ordering::Relaxed);
+
+        let step = self.base_step * (1.0 + adjust);
+
+        for frame_idx in 0..out_frames {
+            self.top_up_history();
+            if self.hist_len < 3 {
+                if !self.shared.dtx_silent.load(Ordering::Acquire) {
+                    self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                self.reset_playback_state();
+                self.fade_to_silence_f32(&mut out[frame_idx * ch..]);
+                let rem = self.consumer.slots() / ch + self.buffered_ahead_frames();
+                self.shared.queued_frames.store(rem, Ordering::Relaxed);
+                return;
+            }
+
+            let t = self.frac_pos;
+            let base = frame_idx * ch;
+            if self.hist_len == 4 {
+                let t2 = t * t;
+                let t3 = t2 * t;
+                for c in 0..ch {
+                    let p0 = f64::from(self.hist[c]);
+                    let p1 = f64::from(self.hist[ch + c]);
+                    let p2 = f64::from(self.hist[2 * ch + c]);
+                    let p3 = f64::from(self.hist[3 * ch + c]);
+                    let cubic = 0.5
+                        * ((2.0 * p1)
+                            + (-p0 + p2) * t
+                            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+                    let s = (cubic as f32 * gain).clamp(-1.0, 1.0);
+                    self.last_out[c] = s;
+                    out[base + c] = s;
+                }
+            } else {
+                for c in 0..ch {
+                    let p1 = f64::from(self.hist[ch + c]);
+                    let p2 = f64::from(self.hist[2 * ch + c]);
+                    let lin = p1 + (p2 - p1) * t;
+                    let s = (lin as f32 * gain).clamp(-1.0, 1.0);
+                    self.last_out[c] = s;
+                    out[base + c] = s;
+                }
+            }
+
+            self.frac_pos += step;
+            while self.frac_pos >= 1.0 {
+                self.frac_pos -= 1.0;
+                self.advance_one_frame();
+            }
+        }
+
+        let rem = self.consumer.slots() / ch + self.buffered_ahead_frames();
+        self.shared.queued_frames.store(rem, Ordering::Relaxed);
+    }
+
+    /// Pull interleaved `f32` audio adapted to `out_channels` with zero heap allocation.
+    pub fn pull_f32_into_channels(
+        &mut self,
+        out: &mut [f32],
+        out_channels: usize,
+        gain: f32,
+        now_ms: u64,
+    ) {
+        let out_ch = out_channels.max(1);
+        if out_ch == self.channels {
+            self.pull_f32_scaled(out, gain, now_ms);
+            return;
+        }
+        let total_frames = out.len() / out_ch;
+        if total_frames == 0 {
+            return;
+        }
+
+        let in_ch = self.channels;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let max_chunk_frames = (scratch.len() / in_ch).max(1);
+        let mut done = 0usize;
+        while done < total_frames {
+            let chunk_frames = (total_frames - done).min(max_chunk_frames);
+            let needed = chunk_frames * in_ch;
+            if scratch.len() >= needed {
+                self.pull_f32_scaled(&mut scratch[..needed], gain, now_ms);
+                for f in 0..chunk_frames {
+                    let dst_base = (done + f) * out_ch;
+                    let src_base = f * in_ch;
+                    if out_ch == 1 && in_ch == 2 {
+                        out[dst_base] = f32::midpoint(scratch[src_base], scratch[src_base + 1]);
+                    } else {
+                        for c in 0..out_ch {
+                            out[dst_base + c] = scratch[src_base + (c % in_ch)];
+                        }
+                    }
+                }
+            } else {
+                out[done * out_ch..(done + chunk_frames) * out_ch].fill(0.0);
+            }
+            done += chunk_frames;
+        }
+        self.scratch = scratch;
+    }
+
+    /// Pull interleaved `i16` audio adapted to `out_channels` with zero heap allocation.
+    pub fn pull_i16_into_channels(
+        &mut self,
+        out: &mut [i16],
+        out_channels: usize,
+        gain: f32,
+        now_ms: u64,
+    ) {
+        let out_ch = out_channels.max(1);
+        let total_frames = out.len() / out_ch;
+        if total_frames == 0 {
+            return;
+        }
+
+        let in_ch = self.channels;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let max_chunk_frames = (scratch.len() / in_ch).max(1);
+        let mut done = 0usize;
+        while done < total_frames {
+            let chunk_frames = (total_frames - done).min(max_chunk_frames);
+            let needed = chunk_frames * in_ch;
+            if scratch.len() >= needed {
+                self.pull_f32_scaled(&mut scratch[..needed], gain, now_ms);
+                for f in 0..chunk_frames {
+                    let dst_base = (done + f) * out_ch;
+                    let src_base = f * in_ch;
+                    if out_ch == 1 && in_ch == 2 {
+                        let mono = f32::midpoint(scratch[src_base], scratch[src_base + 1]);
+                        out[dst_base] = f32_to_i16(mono);
+                    } else {
+                        for c in 0..out_ch {
+                            out[dst_base + c] = f32_to_i16(scratch[src_base + (c % in_ch)]);
+                        }
+                    }
+                }
+            } else {
+                out[done * out_ch..(done + chunk_frames) * out_ch].fill(0);
+            }
+            done += chunk_frames;
+        }
+        self.scratch = scratch;
+    }
+
+    /// Pull interleaved `i16` frames matching this output's channel count with zero allocation.
+    pub fn pull_frames(&mut self, out: &mut [i16], now_ms: u64) {
+        self.pull_i16_into_channels(out, self.channels, 1.0, now_ms);
+    }
+
+    /// Snapshot full real-time playback telemetry.
+    pub fn stats(&self) -> RtRingStats {
+        self.shared.rt_stats()
+    }
+
+    fn buffered_ahead_frames(&self) -> usize {
+        self.hist_len.saturating_sub(1)
+    }
+
+    fn prime_history(&mut self) -> bool {
+        let ch = self.channels;
+        if self.consumer.slots() < 3 * ch {
+            return false;
+        }
+        for slot in 0..3 {
+            let dst_slot = slot + 1;
+            for c in 0..ch {
+                let sample = self.consumer.pop().unwrap_or(0);
+                self.hist[dst_slot * ch + c] = f32::from(sample) / 32_768.0;
+            }
+        }
+        // Duplicate f1 into f0 so t = 0 starts cleanly at the very first input sample.
+        self.hist.copy_within(ch..2 * ch, 0);
+        self.hist_len = 4;
+        self.frac_pos = 0.0;
+        true
+    }
+
+    fn top_up_history(&mut self) {
+        let ch = self.channels;
+        while self.hist_len < 4 && self.consumer.slots() >= ch {
+            let dst = self.hist_len * ch;
+            for c in 0..ch {
+                let sample = self.consumer.pop().unwrap_or(0);
+                self.hist[dst + c] = f32::from(sample) / 32_768.0;
+            }
+            self.hist_len += 1;
+        }
+    }
+
+    fn advance_one_frame(&mut self) {
+        let ch = self.channels;
+        if self.hist_len == 0 {
+            return;
+        }
+        self.hist.copy_within(ch..self.hist_len * ch, 0);
+        if self.consumer.slots() >= ch {
+            let dst = (self.hist_len - 1) * ch;
+            for c in 0..ch {
+                let sample = self.consumer.pop().unwrap_or(0);
+                self.hist[dst + c] = f32::from(sample) / 32_768.0;
+            }
+        } else {
+            self.hist_len -= 1;
+        }
+    }
+
+    fn reset_playback_state(&mut self) {
+        self.primed = false;
+        self.hist_len = 0;
+        self.frac_pos = 0.0;
+        self.pi_integral = 0.0;
+    }
+
+    fn drain_and_reset(&mut self) {
+        let available = self.consumer.slots();
+        if available > 0
+            && let Ok(chunk) = self.consumer.read_chunk(available)
+        {
+            chunk.commit_all();
+        }
+        self.hist.fill(0.0);
+        self.reset_playback_state();
+    }
+
+    fn fade_to_silence_f32(&mut self, out: &mut [f32]) {
+        let ch = self.channels;
+        let frames = out.len() / ch;
+        for f in 0..frames {
+            let base = f * ch;
+            for c in 0..ch {
+                self.last_out[c] *= 0.90;
+                if self.last_out[c].abs() < 1e-5 {
+                    self.last_out[c] = 0.0;
+                }
+                out[base + c] = self.last_out[c];
+            }
+        }
+    }
+}
+
+/// Construct a lock-free SPSC playback pipeline backed by `rtrb`.
+pub fn lock_free_audio_pair(
+    in_sample_rate_hz: u32,
+    out_sample_rate_hz: u32,
+    channels: usize,
+    config: AdaptiveJitterConfig,
+) -> (LockFreeAudioInput, LockFreeAudioOutput) {
+    let ch = channels.max(1);
+    let in_rate = in_sample_rate_hz.max(8_000);
+    let out_rate = out_sample_rate_hz.max(8_000);
+    let in_frames_per_ms = f64::from(in_rate) / 1_000.0;
+    let min_target_frames = (f64::from(config.min_target_ms) * in_frames_per_ms)
+        .round()
+        .max(4.0) as usize;
+    let max_target_frames = (f64::from(config.max_target_ms) * in_frames_per_ms)
+        .round()
+        .max(min_target_frames as f64) as usize;
+    let capacity_frames = (f64::from(config.max_ms) * in_frames_per_ms)
+        .round()
+        .max((max_target_frames * 2) as f64)
+        .max(DEFAULT_FRAME_SAMPLES as f64) as usize;
+    let capacity_samples = capacity_frames * ch;
+
+    let (producer, consumer) = RingBuffer::<i16>::new(capacity_samples);
+    let shared = Arc::new(AudioRtShared::new(min_target_frames));
+
+    let input = LockFreeAudioInput {
+        producer,
+        shared: Arc::clone(&shared),
+        channels: ch,
+        capacity_samples,
+        last_seq: None,
+        last_arrival_us: None,
+        jitter_ema_us: 0.0,
+        expected_interval_us: (config.expected_packet_interval_ms * 1_000.0).max(1.0),
+    };
+    let output = LockFreeAudioOutput {
+        consumer,
+        shared,
+        channels: ch,
+        in_sample_rate_hz: in_rate,
+        out_sample_rate_hz: out_rate,
+        in_frames_per_ms,
+        base_step: f64::from(in_rate) / f64::from(out_rate),
+        config,
+        hist: vec![0.0; 4 * ch],
+        hist_len: 0,
+        frac_pos: 0.0,
+        last_out: vec![0.0; ch],
+        primed: false,
+        pi_integral: 0.0,
+        smoothed_target_frames: min_target_frames as f64,
+        scratch: vec![0.0; SCRATCH_FRAMES * ch],
+    };
+
+    (input, output)
+}
+
+/// Real-time microphone capture producer (owned exclusively by the OS input callback).
+pub struct LockFreeMicInput {
+    producer: Producer<i16>,
+    src_channels: usize,
+    ratio: f64,
+    phase: f64,
+    prev_mono: f32,
+    has_prev: bool,
+    overruns: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for LockFreeMicInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockFreeMicInput")
+            .field("src_channels", &self.src_channels)
+            .field("ratio", &self.ratio)
+            .field("overruns", &self.overruns.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl LockFreeMicInput {
+    /// Downmix interleaved `f32` capture frames to mono, linearly resample, and enqueue lock-free.
+    pub fn push_f32_interleaved(&mut self, data: &[f32]) {
+        let ch = self.src_channels;
+        let frames = data.len() / ch;
+        let inv_ch = 1.0 / ch as f32;
+        self.push_interleaved(frames, |idx| {
+            let base = idx * ch;
+            let mut sum = 0.0_f32;
+            for c in 0..ch {
+                sum += data[base + c];
+            }
+            sum * inv_ch
+        });
+    }
+
+    /// Downmix interleaved `i16` capture frames to mono, linearly resample, and enqueue lock-free.
+    pub fn push_i16_interleaved(&mut self, data: &[i16]) {
+        let ch = self.src_channels;
+        let frames = data.len() / ch;
+        let scale = 1.0 / (ch as f32 * 32_768.0);
+        self.push_interleaved(frames, |idx| {
+            let base = idx * ch;
+            let mut sum = 0.0_f32;
+            for c in 0..ch {
+                sum += f32::from(data[base + c]);
+            }
+            sum * scale
+        });
+    }
+
+    /// Total number of output samples dropped because the capture ring was full.
+    pub fn overruns(&self) -> u64 {
+        self.overruns.load(Ordering::Relaxed)
+    }
+
+    fn push_interleaved<F>(&mut self, frames: usize, mono_at: F)
+    where
+        F: Fn(usize) -> f32,
+    {
+        if frames == 0 {
+            return;
+        }
+        let limit = (frames - 1) as f64;
+        while self.phase < limit {
+            let sample = if self.phase < 0.0 {
+                if !self.has_prev {
+                    self.phase += self.ratio;
+                    continue;
+                }
+                let alpha = (self.phase + 1.0) as f32;
+                let s0 = self.prev_mono;
+                let s1 = mono_at(0);
+                s0 + (s1 - s0) * alpha
+            } else {
+                let i0 = self.phase.floor() as usize;
+                let i1 = (i0 + 1).min(frames - 1);
+                let alpha = (self.phase - i0 as f64) as f32;
+                let s0 = mono_at(i0);
+                let s1 = mono_at(i1);
+                s0 + (s1 - s0) * alpha
+            };
+            if self.producer.push(f32_to_i16(sample)).is_err() {
+                self.overruns.fetch_add(1, Ordering::Relaxed);
+            }
+            self.phase += self.ratio;
+        }
+        self.prev_mono = mono_at(frames - 1);
+        self.has_prev = true;
+        self.phase -= frames as f64;
+    }
+}
+
+/// Async consumer endpoint for the lock-free microphone capture ring.
+pub struct LockFreeMicOutput {
+    consumer: Consumer<i16>,
+    frame_samples: usize,
+    overruns: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for LockFreeMicOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockFreeMicOutput")
+            .field("frame_samples", &self.frame_samples)
+            .field("available_samples", &self.consumer.slots())
+            .field("overruns", &self.overruns.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl LockFreeMicOutput {
+    /// Pop one `frame_samples` mono S16LE frame into `out_bytes` if available without blocking.
+    pub fn try_pop_frame_s16le(&mut self, out_bytes: &mut Vec<u8>) -> bool {
+        let Ok(chunk) = self.consumer.read_chunk(self.frame_samples) else {
+            return false;
+        };
+        out_bytes.clear();
+        out_bytes.reserve(self.frame_samples * 2);
+        let (first, second) = chunk.as_slices();
+        for &sample in first.iter().chain(second.iter()) {
+            out_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        chunk.commit_all();
+        true
+    }
+
+    /// Asynchronously wait for the next mono S16LE capture frame, returning `None` if closed.
+    pub async fn recv_frame(&mut self) -> Option<Vec<u8>> {
+        let mut frame = Vec::with_capacity(self.frame_samples * 2);
+        loop {
+            if self.try_pop_frame_s16le(&mut frame) {
+                return Some(frame);
+            }
+            if self.consumer.is_abandoned() {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Total number of output samples dropped because the capture ring was full.
+    pub fn overruns(&self) -> u64 {
+        self.overruns.load(Ordering::Relaxed)
+    }
+}
+
+/// Construct a lock-free SPSC microphone capture ring backed by `rtrb`.
+pub fn lock_free_mic_pair(
+    src_rate_hz: u32,
+    src_channels: usize,
+    target_rate_hz: u32,
+    frame_samples: usize,
+    capacity_frames: usize,
+) -> (LockFreeMicInput, LockFreeMicOutput) {
+    let ch = src_channels.max(1);
+    let src_rate = src_rate_hz.max(8_000);
+    let target_rate = target_rate_hz.max(8_000);
+    let frame_len = frame_samples.max(1);
+    let cap_samples = frame_len * capacity_frames.max(2);
+    let (producer, consumer) = RingBuffer::<i16>::new(cap_samples);
+    let overruns = Arc::new(AtomicU64::new(0));
+
+    let input = LockFreeMicInput {
+        producer,
+        src_channels: ch,
+        ratio: f64::from(src_rate) / f64::from(target_rate),
+        phase: 0.0,
+        prev_mono: 0.0,
+        has_prev: false,
+        overruns: Arc::clone(&overruns),
+    };
+    let output = LockFreeMicOutput {
+        consumer,
+        frame_samples: frame_len,
+        overruns,
+    };
+
+    (input, output)
+}
+
+#[inline]
+fn f32_to_i16(s: f32) -> i16 {
+    (s * 32_767.0)
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tone::ToneGenerator;
+    use std::f64::consts::TAU;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    fn make_pcm(frames: usize, channels: usize, val: i16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames * channels * 2);
+        for _ in 0..(frames * channels) {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn spsc_lock_free_multithreaded_48k_to_44k1_zero_underruns_and_zero_clicks() {
+        let (mut input, mut output) =
+            lock_free_audio_pair(48_000, 44_100, 2, AdaptiveJitterConfig::default());
+        let prefill_done = Arc::new(AtomicBool::new(false));
+        let prefill_flag = Arc::clone(&prefill_done);
+        let origin = std::time::Instant::now();
+
+        let producer = thread::spawn(move || {
+            let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.4);
+            // Pre-fill 40 ms (8 packets) before consumer begins pulling.
+            for seq in 0u32..8 {
+                let pcm = tone.next_s16le_bytes(240);
+                input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
+            }
+            prefill_flag.store(true, Ordering::Release);
+
+            // Stream 120 x 5 ms packets paced to a shared wall-clock schedule.
+            for step in 0u32..120 {
+                let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
+                if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
+                    thread::sleep(wait);
+                }
+                let seq = 8 + step;
+                let pcm = tone.next_s16le_bytes(240);
+                input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
+            }
+            input
+        });
+
+        while !prefill_done.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+
+        let mut max_step = 0.0_f32;
+        let mut prev_left: Option<f32> = None;
+        let mut started_audio = false;
+        let mut saw_energy = false;
+
+        for step in 0u32..110 {
+            let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
+            if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
+                thread::sleep(wait);
+            }
+            let out_frames = if step % 2 == 0 { 220 } else { 221 };
+            let mut out = vec![0.0_f32; out_frames * 2];
+            let now_ms = u64::from(step) * 5;
+            output.pull_f32_scaled(&mut out, 1.0, now_ms);
+            for frame in out.as_chunks::<2>().0 {
+                let s = frame[0];
+                if s.abs() > 0.01 {
+                    saw_energy = true;
+                    started_audio = true;
+                }
+                if started_audio && let Some(p) = prev_left {
+                    max_step = max_step.max((s - p).abs());
+                }
+                prev_left = Some(s);
+            }
+        }
+
+        let input = producer.join().expect("producer thread panicked");
+        let stats = output.stats();
+        assert!(saw_energy, "expected non-silent 440 Hz tone output");
+        assert_eq!(stats.base.underruns, 0);
+        assert_eq!(stats.base.overruns, 0);
+        assert!(stats.rate_ppm_offset.abs() <= 3_000);
+        assert!(
+            max_step < 0.06,
+            "unexpected discontinuity in 48k->44.1k stream: max_step={max_step}"
+        );
+        drop(input);
+    }
+
+    #[test]
+    fn adaptive_pi_jitter_tracks_ethernet_to_wifi_and_back() {
+        let config = AdaptiveJitterConfig::default();
+        let (mut input, mut output) = lock_free_audio_pair(48_000, 48_000, 2, config);
+        let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.3);
+        let mut out = vec![0.0_f32; 240 * 2];
+        let mut seq = 0u32;
+        let mut t_us = 0u64;
+
+        // Phase 1: Ethernet baseline (0 ms jitter, exact 5 ms arrival spacing).
+        for _ in 0..40 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, t_us);
+            output.pull_f32_scaled(&mut out, 1.0, t_us / 1_000);
+            let ppm = output.stats().rate_ppm_offset;
+            assert!(ppm.abs() <= 3_000, "ppm out of bounds: {ppm}");
+            seq += 1;
+            t_us += 5_000;
+        }
+        let ethernet_target = output.stats().base.target_frames;
+        assert!(
+            (690..=750).contains(&ethernet_target),
+            "expected ~720 target frames on Ethernet, got {ethernet_target}"
+        );
+
+        // Phase 2: Wi-Fi burst (15 ms synthetic arrival jitter).
+        let mut max_wifi_target = ethernet_target;
+        for i in 0..80 {
+            let jitter_us = if i % 2 == 0 { 15_000 } else { 0 };
+            let arrival_us = t_us + jitter_us;
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, arrival_us);
+            output.pull_f32_scaled(&mut out, 1.0, t_us / 1_000);
+            let stats = output.stats();
+            assert!(
+                stats.rate_ppm_offset.abs() <= 3_000,
+                "ppm out of bounds: {}",
+                stats.rate_ppm_offset
+            );
+            max_wifi_target = max_wifi_target.max(stats.base.target_frames);
+            seq += 1;
+            t_us += 5_000;
+        }
+        assert!(
+            max_wifi_target >= 1_550,
+            "expected target to rise toward 1680 frames under 15 ms jitter, got {max_wifi_target}"
+        );
+
+        // Phase 3: Return to Ethernet (0 ms jitter).
+        for _ in 0..220 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, t_us);
+            output.pull_f32_scaled(&mut out, 1.0, t_us / 1_000);
+            let ppm = output.stats().rate_ppm_offset;
+            assert!(ppm.abs() <= 3_000, "ppm out of bounds: {ppm}");
+            seq += 1;
+            t_us += 5_000;
+        }
+        let settled_target = output.stats().base.target_frames;
+        assert!(
+            settled_target < 850,
+            "expected target to settle back toward 720 frames on Ethernet, got {settled_target}"
+        );
+    }
+
+    #[test]
+    fn dtx_keepalive_prevents_deadman_and_underruns() {
+        let config = AdaptiveJitterConfig::default();
+        let (mut input, mut output) = lock_free_audio_pair(48_000, 48_000, 2, config);
+        let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.35);
+        let mut out = vec![0.0_f32; 240 * 2];
+        let mut seq = 0u32;
+        let mut now_ms = 0u64;
+
+        // Send 60 ms of active audio.
+        for _ in 0..12 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes(seq, &pcm, now_ms);
+            output.pull_f32_scaled(&mut out, 1.0, now_ms);
+            seq += 1;
+            now_ms += 5;
+        }
+        let jitter_before_dtx = output.stats().jitter_ema_us;
+
+        // Transition immediately to DTX silence and send keepalives every 500 ms for 2 seconds.
+        input.push_dtx_keepalive(seq, now_ms);
+        seq += 1;
+        assert!(output.stats().dtx_silent);
+
+        let dtx_end_ms = now_ms + 2_000;
+        let mut next_keepalive_ms = now_ms + 500;
+        while now_ms < dtx_end_ms {
+            if now_ms >= next_keepalive_ms {
+                input.push_dtx_keepalive(seq, now_ms);
+                seq += 1;
+                next_keepalive_ms += 500;
+            }
+            output.pull_f32_scaled(&mut out, 1.0, now_ms);
+            now_ms += 5;
+        }
+
+        let mid_stats = output.stats();
+        assert_eq!(mid_stats.base.deadman_silenced, 0);
+        assert_eq!(mid_stats.base.underruns, 0);
+        assert!(mid_stats.dtx_silent);
+        assert_eq!(mid_stats.jitter_ema_us, jitter_before_dtx);
+        assert!(out.iter().all(|&s| s.abs() < 1e-4));
+
+        // Resume active audio and verify smooth non-silent playback with zero underruns.
+        let mut resumed_energy = false;
+        for _ in 0..20 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes(seq, &pcm, now_ms);
+            output.pull_f32_scaled(&mut out, 1.0, now_ms);
+            if out.iter().any(|&s| s.abs() > 0.05) {
+                resumed_energy = true;
+            }
+            seq += 1;
+            now_ms += 5;
+        }
+        let final_stats = output.stats();
+        assert!(resumed_energy, "expected audio to resume after DTX");
+        assert!(!final_stats.dtx_silent);
+        assert_eq!(final_stats.base.deadman_silenced, 0);
+        assert_eq!(final_stats.base.underruns, 0);
+    }
+
+    #[test]
+    fn deadman_and_revoke_zero_immediately() {
+        let config = AdaptiveJitterConfig {
+            min_target_ms: 10,
+            max_target_ms: 35,
+            max_ms: 100,
+            deadman_ms: 40,
+            ..AdaptiveJitterConfig::default()
+        };
+        let (mut input, mut output) = lock_free_audio_pair(48_000, 48_000, 2, config);
+        let control = input.control();
+
+        // Fill 20 ms at t = 1_000 ms and pull active audio.
+        let samples = vec![12_000i16; 960 * 2];
+        input.push_s16le_samples(&samples, 1_000);
+        let mut out = vec![0i16; 240 * 2];
+        output.pull_frames(&mut out, 1_010);
+        assert!(out.iter().all(|&s| (s - 12_000).abs() <= 4));
+
+        // 45 ms after last packet -> deadman triggers fade-to-silence and drains queued frames.
+        output.pull_frames(&mut out, 1_045);
+        assert_eq!(*out.last().unwrap(), 0);
+        assert_eq!(control.stats().base.deadman_silenced, 1);
+        assert_eq!(control.stats().base.queued_frames, 0);
+
+        // Refill, then revoke: output must immediately zero and future pushes must be ignored.
+        input.push_sequenced_s16le_bytes(1, &make_pcm(960, 2, 10_000), 1_050);
+        control.revoke();
+        input.push_sequenced_s16le_bytes(2, &make_pcm(960, 2, 10_000), 1_055);
+        out.fill(777);
+        output.pull_frames(&mut out, 1_060);
+        assert!(out.iter().all(|&s| s == 0));
+        assert!(control.ring_stats().revoked);
+    }
+
+    #[test]
+    fn lock_free_mic_capture_resamples_without_mutex() {
+        let (mut mic_in, mut mic_out) = lock_free_mic_pair(44_100, 2, 48_000, 240, 32);
+
+        // Feed 10 ms chunks of 44.1 kHz stereo 440 Hz sine via f32 first, then i16.
+        let mut phase = 0.0_f64;
+        let step = TAU * 440.0 / 44_100.0;
+        for chunk_idx in 0..10 {
+            let frames = 441usize;
+            if chunk_idx < 5 {
+                let mut f32_buf = Vec::with_capacity(frames * 2);
+                for _ in 0..frames {
+                    let s = (phase.sin() * 0.5) as f32;
+                    f32_buf.push(s);
+                    f32_buf.push(s);
+                    phase = (phase + step) % TAU;
+                }
+                mic_in.push_f32_interleaved(&f32_buf);
+            } else {
+                let mut i16_buf = Vec::with_capacity(frames * 2);
+                for _ in 0..frames {
+                    let s = (phase.sin() * 0.5 * f64::from(i16::MAX)).round() as i16;
+                    i16_buf.push(s);
+                    i16_buf.push(s);
+                    phase = (phase + step) % TAU;
+                }
+                mic_in.push_i16_interleaved(&i16_buf);
+            }
+        }
+
+        // 100 ms of 44.1 kHz input -> ~19 full 240-sample (5 ms) 48 kHz mono S16LE frames.
+        let mut popped_frames = 0usize;
+        let mut frame_bytes = Vec::new();
+        let mut max_step = 0i32;
+        let mut prev: Option<i16> = None;
+        while mic_out.try_pop_frame_s16le(&mut frame_bytes) {
+            assert_eq!(frame_bytes.len(), 240 * 2);
+            for &pair in frame_bytes.as_chunks::<2>().0 {
+                let s = i16::from_le_bytes(pair);
+                if let Some(p) = prev {
+                    max_step = max_step.max((i32::from(s) - i32::from(p)).abs());
+                }
+                prev = Some(s);
+            }
+            popped_frames += 1;
+        }
+
+        assert!(
+            popped_frames >= 18,
+            "expected at least 18 frames from 100 ms capture, got {popped_frames}"
+        );
+        assert_eq!(mic_out.overruns(), 0);
+        // 440 Hz sine at 48 kHz with amplitude 0.5 has max sample delta ~944 i16 units.
+        assert!(
+            max_step < 1_500,
+            "unexpected discontinuity in resampled mic capture: max_step={max_step}"
+        );
+    }
+}

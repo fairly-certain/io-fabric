@@ -182,6 +182,7 @@ pub enum AudioCodec {
     Opus5ms,
     Opus10ms,
     PcmS16Le,
+    ImaAdpcm,
 }
 
 /// Audio format capability of an endpoint.

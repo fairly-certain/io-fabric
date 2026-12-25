@@ -7,10 +7,11 @@ mod bench;
 mod daemon;
 mod live;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use daemon::{DaemonConfig, run_daemon};
 use io_fabric_actuators::{discover_local_manifest, plan_bluetooth_swap};
 use io_fabric_arbiter::{LeaseArbiter, RouteRule, virtual_endpoint};
+use io_fabric_audio::AudioCodec as WireAudioCodec;
 use io_fabric_client::{FabricClient, UnixFabricClient};
 use io_fabric_protocol::{
     AudioCodec, AudioFormat, BluetoothDeviceInfo, CapabilityManifest, EgressScope,
@@ -32,6 +33,32 @@ use std::process::ExitCode;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliAudioCodec {
+    /// Zero-codec 16-bit PCM (lowest latency on LAN).
+    Pcm,
+    /// Pure-Rust 4:1 IMA-ADPCM compact codec (~384 kbps stereo / ~192 kbps mono).
+    Adpcm,
+}
+
+impl From<CliAudioCodec> for WireAudioCodec {
+    fn from(c: CliAudioCodec) -> Self {
+        match c {
+            CliAudioCodec::Pcm => Self::Pcm16,
+            CliAudioCodec::Adpcm => Self::ImaAdpcm,
+        }
+    }
+}
+
+impl From<CliAudioCodec> for AudioCodec {
+    fn from(c: CliAudioCodec) -> Self {
+        match c {
+            CliAudioCodec::Pcm => Self::PcmS16Le,
+            CliAudioCodec::Adpcm => Self::ImaAdpcm,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -63,6 +90,17 @@ struct LiveAudioArgs {
     /// Gain/ducking for incoming remote audio in tenths of a dB (0 = unity, -60 = -6 dB).
     #[arg(long, default_value_t = 0)]
     gain_tenths_db: i16,
+    /// Enable silence suppression (DTX: drops 200 Hz audio to 2 Hz keepalives during silence).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
+    dtx: bool,
+    /// Wire audio codec (`pcm` for zero-codec LAN fast path, `adpcm` for 4:1 compact mode).
+    #[arg(long, value_enum, default_value_t = CliAudioCodec::Pcm)]
+    codec: CliAudioCodec,
     /// Transmit a deterministic 440 Hz sine wave instead of live capture.
     #[arg(long)]
     test_tone: bool,
@@ -83,6 +121,8 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             out_device: a.out_device,
             virtual_mic: a.virtual_mic,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
+            dtx: a.dtx,
+            codec: a.codec.into(),
             test_tone: a.test_tone,
             ttl_secs: a.ttl_secs,
         }
@@ -299,6 +339,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                     out_device: audio.out_device,
                     virtual_mic: audio.virtual_mic,
                     gain_tenths_db: audio.gain_tenths_db,
+                    dtx: audio.dtx,
+                    codec: Some(audio.codec.into()),
                 })
                 .map_err(|e| e.to_string())?;
             println!("{msg}");

@@ -1,7 +1,7 @@
 //! Versioned local Unix-socket IPC contract between the single-owner `io-fabric daemon`
 //! and thin UI/CLI consumers (`io-fabric-client` in `plugged-in-desktop` and `somewhere-desktop`).
 
-use crate::{ActiveLease, CapabilityManifest, EndpointId, LeaseId, PeerId, RouteRule};
+use crate::{ActiveLease, AudioCodec, CapabilityManifest, EndpointId, LeaseId, PeerId, RouteRule};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -19,6 +19,10 @@ pub struct TrustedPeerRecord {
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_addr: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Desired live audio/mic link configuration for one remote peer.
@@ -48,6 +52,12 @@ pub struct PeerLinkSpec {
     /// Gain/ducking in tenths of a dB (`0` = unity, `-60` = `-6.0 dB`).
     #[serde(default)]
     pub gain_tenths_db: i16,
+    /// Enable silence suppression (DTX / 2 Hz keepalive) on outgoing audio streams.
+    #[serde(default = "default_true")]
+    pub dtx: bool,
+    /// Preferred outgoing wire audio codec (`None` defaults to `PcmS16Le`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<AudioCodec>,
 }
 
 /// Connection lifecycle state of a supervised peer link.

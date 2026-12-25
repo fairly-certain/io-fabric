@@ -1,22 +1,26 @@
 //! Native macOS `CoreAudio` capture & playback backend built on `cpal` (`#![forbid(unsafe_code)]`).
 //!
-//! Playback pulls directly from [`DriftCompensatingRing`] inside the real-time `CoreAudio`
-//! callback, eliminating intermediate timer jitter and handling continuous 48 kHz -> 44.1 kHz
-//! Bluetooth A2DP resampling plus crystal clock-drift compensation in a single phase accumulator.
+//! Both capture and playback communicate with async/network tasks exclusively through lock-free,
+//! wait-free `rtrb` SPSC rings ([`crate::rt`]). Zero `Mutex` locks and zero heap allocations occur
+//! inside `CoreAudio` real-time callbacks. Playback uses continuous-phase Catmull-Rom cubic ASRC
+//! with adaptive PI target tracking (15 ms Ethernet floor to 35 ms Wi-Fi ceiling).
 
 use crate::AudioError;
 use crate::mixer::tenths_db_to_linear;
-use crate::ring::{DriftCompensatingRing, PLAYBACK_DEADMAN_MS, RingStats};
+use crate::ring::RingStats;
+use crate::rt::{
+    AdaptiveJitterConfig, LockFreeAudioControl, LockFreeAudioInput, LockFreeMicOutput, RtRingStats,
+    lock_free_audio_pair, lock_free_mic_pair,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Instant;
-use tokio::sync::mpsc;
 
 /// Live macOS `CoreAudio` microphone capture streaming 48 kHz mono S16LE chunks.
 pub struct MacAudioCapture {
     _stream: Stream,
-    rx: mpsc::Receiver<Vec<u8>>,
+    output: LockFreeMicOutput,
     device_name: String,
 }
 
@@ -45,61 +49,31 @@ impl MacAudioCapture {
         let src_rate = supported.sample_rate();
         let src_channels = usize::from(supported.channels()).max(1);
         let config: StreamConfig = supported.config();
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
-        let accum = Arc::new(Mutex::new(Vec::<i16>::with_capacity(frame_samples * 2)));
-        let ratio = f64::from(src_rate) / f64::from(target_rate_hz);
-        let phase = Arc::new(Mutex::new(0.0_f64));
+        let (mut mic_in, output) =
+            lock_free_mic_pair(src_rate, src_channels, target_rate_hz, frame_samples, 64);
 
         let err_fn = |err| eprintln!("macOS CoreAudio input error: {err}");
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => {
-                let accum_c = Arc::clone(&accum);
-                let phase_c = Arc::clone(&phase);
-                let tx_c = tx.clone();
-                device
-                    .build_input_stream(
-                        config,
-                        move |data: &[f32], _| {
-                            push_resampled_mono(
-                                data,
-                                src_channels,
-                                ratio,
-                                frame_samples,
-                                &accum_c,
-                                &phase_c,
-                                &tx_c,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::Backend(format!("build f32 input stream: {e}")))?
-            }
-            SampleFormat::I16 => {
-                let accum_c = Arc::clone(&accum);
-                let phase_c = Arc::clone(&phase);
-                let tx_c = tx.clone();
-                device
-                    .build_input_stream(
-                        config,
-                        move |data: &[i16], _| {
-                            let f32_buf: Vec<f32> =
-                                data.iter().map(|&s| f32::from(s) / 32_768.0).collect();
-                            push_resampled_mono(
-                                &f32_buf,
-                                src_channels,
-                                ratio,
-                                frame_samples,
-                                &accum_c,
-                                &phase_c,
-                                &tx_c,
-                            );
-                        },
-                        err_fn,
-                        None,
-                    )
-                    .map_err(|e| AudioError::Backend(format!("build i16 input stream: {e}")))?
-            }
+            SampleFormat::F32 => device
+                .build_input_stream(
+                    config,
+                    move |data: &[f32], _| {
+                        mic_in.push_f32_interleaved(data);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| AudioError::Backend(format!("build f32 input stream: {e}")))?,
+            SampleFormat::I16 => device
+                .build_input_stream(
+                    config,
+                    move |data: &[i16], _| {
+                        mic_in.push_i16_interleaved(data);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| AudioError::Backend(format!("build i16 input stream: {e}")))?,
             other => {
                 return Err(AudioError::Backend(format!(
                     "unsupported CoreAudio input format {other:?}"
@@ -112,7 +86,7 @@ impl MacAudioCapture {
 
         Ok(Self {
             _stream: stream,
-            rx,
+            output,
             device_name,
         })
     }
@@ -125,14 +99,15 @@ impl MacAudioCapture {
 
     /// Receive the next 5 ms 48 kHz mono S16LE PCM packet.
     pub async fn recv_frame(&mut self) -> Option<Vec<u8>> {
-        self.rx.recv().await
+        self.output.recv_frame().await
     }
 }
 
-/// Live macOS `CoreAudio` output pulling directly from a continuous-phase [`DriftCompensatingRing`].
+/// Live macOS `CoreAudio` output pulling directly from a lock-free adaptive cubic ASRC ring.
 pub struct MacAudioPlayback {
     _stream: Stream,
-    ring: Arc<Mutex<DriftCompensatingRing>>,
+    input: Mutex<LockFreeAudioInput>,
+    control: LockFreeAudioControl,
     device_name: String,
     out_rate_hz: u32,
 }
@@ -166,15 +141,14 @@ impl MacAudioPlayback {
         let config: StreamConfig = supported.config();
         let gain = tenths_db_to_linear(gain_tenths_db);
 
-        let ring = Arc::new(Mutex::new(DriftCompensatingRing::with_resample(
+        let (audio_in, mut audio_out) = lock_free_audio_pair(
             in_sample_rate_hz,
             out_rate_hz,
             2,
-            35,
-            140,
-            PLAYBACK_DEADMAN_MS,
-        )));
-        let ring_cb = Arc::clone(&ring);
+            AdaptiveJitterConfig::default(),
+        );
+        let control = audio_in.control();
+        let input = Mutex::new(audio_in);
         let err_fn = |err| eprintln!("macOS CoreAudio output error: {err}");
 
         let stream = match supported.sample_format() {
@@ -183,22 +157,7 @@ impl MacAudioPlayback {
                     config,
                     move |data: &mut [f32], _| {
                         let now_ms = epoch_start.elapsed().as_millis() as u64;
-                        let Ok(mut r) = ring_cb.try_lock() else {
-                            data.fill(0.0);
-                            return;
-                        };
-                        if out_channels == 2 {
-                            r.pull_f32_scaled(data, gain, now_ms);
-                        } else {
-                            let frames = data.len() / out_channels;
-                            let mut stereo = vec![0.0_f32; frames * 2];
-                            r.pull_f32_scaled(&mut stereo, gain, now_ms);
-                            for f in 0..frames {
-                                for ch in 0..out_channels {
-                                    data[f * out_channels + ch] = stereo[f * 2 + (ch % 2)];
-                                }
-                            }
-                        }
+                        audio_out.pull_f32_into_channels(data, out_channels, gain, now_ms);
                     },
                     err_fn,
                     None,
@@ -209,22 +168,7 @@ impl MacAudioPlayback {
                     config,
                     move |data: &mut [i16], _| {
                         let now_ms = epoch_start.elapsed().as_millis() as u64;
-                        let Ok(mut r) = ring_cb.try_lock() else {
-                            data.fill(0);
-                            return;
-                        };
-                        let frames = data.len() / out_channels;
-                        let mut stereo = vec![0.0_f32; frames * 2];
-                        r.pull_f32_scaled(&mut stereo, gain, now_ms);
-                        for f in 0..frames {
-                            for ch in 0..out_channels {
-                                let s = stereo[f * 2 + (ch % 2)];
-                                data[f * out_channels + ch] = (s * 32_767.0)
-                                    .round()
-                                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
-                                    as i16;
-                            }
-                        }
+                        audio_out.pull_i16_into_channels(data, out_channels, gain, now_ms);
                     },
                     err_fn,
                     None,
@@ -242,7 +186,8 @@ impl MacAudioPlayback {
 
         Ok(Self {
             _stream: stream,
-            ring,
+            input,
+            control,
             device_name,
             out_rate_hz,
         })
@@ -260,69 +205,50 @@ impl MacAudioPlayback {
         self.out_rate_hz
     }
 
-    /// Push one sequenced incoming 48 kHz stereo S16LE packet directly into the playback ring.
+    /// Push one sequenced incoming 48 kHz stereo S16LE packet into the lock-free playback ring.
     pub fn push_sequenced_packet(&self, seq: u32, payload: &[u8], now_ms: u64) {
-        if let Ok(mut r) = self.ring.lock() {
-            r.push_sequenced_s16le_bytes(seq, payload, now_ms);
+        if let Ok(mut input) = self.input.lock() {
+            input.push_sequenced_s16le_bytes(seq, payload, now_ms);
         }
     }
 
-    /// Immediately zero and lock the playback ring on session stop/revocation.
+    /// Push decoded or PLC interleaved stereo `i16` samples directly into the playback ring.
+    pub fn push_s16le_samples(&self, samples: &[i16], now_ms: u64) {
+        if let Ok(mut input) = self.input.lock() {
+            input.push_s16le_samples(samples, now_ms);
+        }
+    }
+
+    /// Push sequenced decoded stereo `i16` samples while updating inter-arrival jitter tracking.
+    pub fn push_sequenced_s16le_samples(&self, seq: u32, samples: &[i16], now_ms: u64) {
+        if let Ok(mut input) = self.input.lock() {
+            input.push_sequenced_s16le_samples(seq, samples, now_ms);
+        }
+    }
+
+    /// Record a sequenced DTX silence keepalive without corrupting jitter estimation.
+    pub fn push_dtx_keepalive(&self, seq: u32, now_ms: u64) {
+        if let Ok(mut input) = self.input.lock() {
+            input.push_dtx_keepalive(seq, now_ms);
+        }
+    }
+
+    /// Immediately zero and lock the playback ring on session stop/revocation (lock-free).
     pub fn revoke(&self) {
-        if let Ok(mut r) = self.ring.lock() {
-            r.revoke();
-        }
+        self.control.revoke();
     }
 
-    /// Snapshot live ring health counters.
+    /// Snapshot live ring health counters (lock-free).
     #[must_use]
     pub fn stats(&self) -> RingStats {
-        self.ring
-            .lock()
-            .map_or_else(|_| RingStats::default(), |r| r.stats())
+        self.control.ring_stats()
     }
-}
 
-fn push_resampled_mono(
-    data: &[f32],
-    src_channels: usize,
-    ratio: f64,
-    frame_samples: usize,
-    accum: &Arc<Mutex<Vec<i16>>>,
-    phase: &Arc<Mutex<f64>>,
-    tx: &mpsc::Sender<Vec<u8>>,
-) {
-    let frames = data.len() / src_channels;
-    if frames == 0 {
-        return;
+    /// Snapshot full real-time playback telemetry including jitter EMA and ASRC ppm (lock-free).
+    #[must_use]
+    pub fn rt_stats(&self) -> RtRingStats {
+        self.control.stats()
     }
-    let Ok(mut acc) = accum.lock() else {
-        return;
-    };
-    let Ok(mut pos) = phase.lock() else {
-        return;
-    };
-
-    while (*pos as usize) < frames {
-        let idx = *pos as usize;
-        let mut mono = 0.0_f32;
-        for ch in 0..src_channels {
-            mono += data[idx * src_channels + ch];
-        }
-        mono /= src_channels as f32;
-        let s16 = (mono * 32_767.0).clamp(-32_768.0, 32_767.0) as i16;
-        acc.push(s16);
-        *pos += ratio;
-
-        if acc.len() >= frame_samples {
-            let mut bytes = Vec::with_capacity(frame_samples * 2);
-            for s in acc.drain(..frame_samples) {
-                bytes.extend_from_slice(&s.to_le_bytes());
-            }
-            let _ = tx.try_send(bytes);
-        }
-    }
-    *pos -= frames as f64;
 }
 
 fn device_display_name(dev: &Device, fallback: &str) -> String {

@@ -1,4 +1,4 @@
-//! Compact zero-alloc audio datagram framing (`IOA1`) and length-delimited JSON control framing.
+//! Compact zero-alloc audio datagram framing (`IOA1` / `IOA2`) and length-delimited JSON control framing.
 
 use bytes::{BufMut, Bytes, BytesMut};
 use io_fabric_protocol::{CapabilityManifest, LeaseId, LeaseSpec};
@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::quic::TransportError;
 
-/// 4-byte magic tag for `io-fabric` v1 audio datagrams.
+/// 4-byte magic tag for `io-fabric` v1 audio datagrams (raw PCM16 / Opus).
 pub const AUDIO_MAGIC: [u8; 4] = *b"IOA1";
+/// 4-byte magic tag for `io-fabric` v2 audio datagrams (`IMA-ADPCM` + DTX silence keepalives).
+pub const AUDIO_MAGIC_V2: [u8; 4] = *b"IOA2";
+/// Frame flag bit indicating a compact DTX silence keepalive packet (no audio payload).
+pub const AUDIO_FLAG_DTX_SILENCE: u16 = 0x0001;
 /// Fixed header size: `magic(4) + track_id(4) + seq(4) + sample_rate(4) + channels(1) + codec(1) + flags(2)`.
 pub const AUDIO_FRAME_HEADER_LEN: usize = 20;
 /// Maximum payload bytes per unreliable QUIC audio datagram (keeps total packet under 1200 B MTU).
@@ -15,7 +19,7 @@ pub const MAX_AUDIO_PAYLOAD_LEN: usize = 1120;
 /// Maximum control JSON frame size (256 KiB).
 pub const MAX_CONTROL_FRAME_LEN: usize = 256 * 1024;
 
-/// Audio payload encoding inside an `IOA1` datagram.
+/// Audio payload encoding inside an `IOA1`/`IOA2` datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum WireCodec {
@@ -23,6 +27,8 @@ pub enum WireCodec {
     PcmS16Le = 0,
     /// Opus frame (for low-bandwidth WAN/Tailscale links).
     Opus = 1,
+    /// Pure-Rust 4:1 IMA-ADPCM packet-independent low-latency codec (`IOA2`).
+    ImaAdpcm = 2,
 }
 
 impl WireCodec {
@@ -30,6 +36,7 @@ impl WireCodec {
         match b {
             0 => Ok(Self::PcmS16Le),
             1 => Ok(Self::Opus),
+            2 => Ok(Self::ImaAdpcm),
             other => Err(TransportError::Wire(format!(
                 "unknown audio wire codec id {other}"
             ))),
@@ -37,7 +44,7 @@ impl WireCodec {
     }
 }
 
-/// Single unreliable `IOA1` audio datagram carried over QUIC RFC 9221 datagrams.
+/// Single unreliable `IOA1`/`IOA2` audio datagram carried over QUIC RFC 9221 datagrams.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioFrame {
     pub track_id: u32,
@@ -50,7 +57,16 @@ pub struct AudioFrame {
 }
 
 impl AudioFrame {
+    /// Whether this datagram is a compact DTX silence keepalive packet.
+    #[must_use]
+    pub const fn is_dtx_silence(&self) -> bool {
+        (self.flags & AUDIO_FLAG_DTX_SILENCE) != 0
+    }
+
     /// Encode this audio frame into a compact `Bytes` datagram.
+    ///
+    /// Uses `IOA2` when carrying v2 extensions (`ImaAdpcm` or `AUDIO_FLAG_DTX_SILENCE`),
+    /// and remains 100% wire-compatible with `IOA1` for plain `PcmS16Le`/`Opus` packets.
     pub fn encode(&self) -> Result<Bytes, TransportError> {
         if self.payload.len() > MAX_AUDIO_PAYLOAD_LEN {
             return Err(TransportError::Wire(format!(
@@ -59,8 +75,13 @@ impl AudioFrame {
                 MAX_AUDIO_PAYLOAD_LEN
             )));
         }
+        let magic = if self.codec == WireCodec::ImaAdpcm || self.is_dtx_silence() {
+            &AUDIO_MAGIC_V2
+        } else {
+            &AUDIO_MAGIC
+        };
         let mut buf = BytesMut::with_capacity(AUDIO_FRAME_HEADER_LEN + self.payload.len());
-        buf.put_slice(&AUDIO_MAGIC);
+        buf.put_slice(magic);
         buf.put_u32_le(self.track_id);
         buf.put_u32_le(self.seq);
         buf.put_u32_le(self.sample_rate_hz);
@@ -71,7 +92,7 @@ impl AudioFrame {
         Ok(buf.freeze())
     }
 
-    /// Decode an `IOA1` datagram without copying the payload slice.
+    /// Decode an `IOA1` or `IOA2` datagram without copying the payload slice.
     pub fn decode(raw: &Bytes) -> Result<Self, TransportError> {
         if raw.len() < AUDIO_FRAME_HEADER_LEN {
             return Err(TransportError::Wire(format!(
@@ -79,8 +100,9 @@ impl AudioFrame {
                 raw.len()
             )));
         }
-        if raw[0..4] != AUDIO_MAGIC {
-            return Err(TransportError::Wire("invalid IOA1 audio magic".into()));
+        let magic = &raw[0..4];
+        if magic != AUDIO_MAGIC && magic != AUDIO_MAGIC_V2 {
+            return Err(TransportError::Wire("invalid IOA1/IOA2 audio magic".into()));
         }
         let track_id = u32::from_le_bytes(raw[4..8].try_into().expect("4 bytes"));
         let seq = u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes"));
@@ -169,5 +191,37 @@ mod tests {
             payload: Bytes::from(vec![0u8; MAX_AUDIO_PAYLOAD_LEN + 1]),
         };
         assert!(frame.encode().is_err());
+    }
+
+    #[test]
+    fn ioa2_adpcm_and_dtx_keepalive_roundtrip_with_ioa1_compat() {
+        let adpcm = AudioFrame {
+            track_id: 1,
+            seq: 99,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            codec: WireCodec::ImaAdpcm,
+            flags: 0,
+            payload: Bytes::from_static(&[0xAA, 0xBB, 0xCC]),
+        };
+        let enc_adpcm = adpcm.encode().unwrap();
+        assert_eq!(&enc_adpcm[0..4], &AUDIO_MAGIC_V2);
+        assert_eq!(AudioFrame::decode(&enc_adpcm).unwrap(), adpcm);
+
+        let keepalive = AudioFrame {
+            track_id: 2,
+            seq: 100,
+            sample_rate_hz: 48_000,
+            channels: 1,
+            codec: WireCodec::PcmS16Le,
+            flags: AUDIO_FLAG_DTX_SILENCE,
+            payload: Bytes::new(),
+        };
+        let enc_ka = keepalive.encode().unwrap();
+        assert_eq!(&enc_ka[0..4], &AUDIO_MAGIC_V2);
+        assert_eq!(enc_ka.len(), AUDIO_FRAME_HEADER_LEN);
+        let dec_ka = AudioFrame::decode(&enc_ka).unwrap();
+        assert!(dec_ka.is_dtx_silence());
+        assert_eq!(dec_ka, keepalive);
     }
 }

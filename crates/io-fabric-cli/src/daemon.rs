@@ -12,12 +12,14 @@ use io_fabric_actuators::{AudioWatchEvent, LinuxAudioWatcher};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use io_fabric_actuators::{discover_local_audio_endpoints, discover_local_bluetooth_devices};
 use io_fabric_arbiter::LeaseArbiter;
+use io_fabric_audio::AudioCodec as WireAudioCodec;
 use io_fabric_client::default_socket_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use io_fabric_protocol::{BluetoothDeviceInfo, EndpointDescriptor};
 use io_fabric_protocol::{
-    CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus, IPC_PROTOCOL_VERSION,
-    MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot, PeerLinkSpec, PeerLinkState,
+    AudioCodec, CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus,
+    IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot, PeerLinkSpec,
+    PeerLinkState,
 };
 use io_fabric_transport::{
     ControlMessage, FileIdentityStore, NodeFingerprint, PeerPinPolicy, QuicPeer, TrustStore,
@@ -316,6 +318,8 @@ async fn handle_inbound_quic(
         out_device: None,
         virtual_mic,
         remote_audio_gain_tenths_db: 0,
+        dtx: true,
+        codec: WireAudioCodec::Pcm16,
         test_tone: false,
         ttl_secs: 0,
     };
@@ -446,6 +450,11 @@ fn spawn_supervised_outbound(
                         out_device: spec.out_device.clone(),
                         virtual_mic: spec.virtual_mic,
                         remote_audio_gain_tenths_db: spec.gain_tenths_db,
+                        dtx: spec.dtx,
+                        codec: match spec.codec {
+                            Some(AudioCodec::ImaAdpcm) => WireAudioCodec::ImaAdpcm,
+                            _ => WireAudioCodec::Pcm16,
+                        },
                         test_tone: false,
                         ttl_secs: 0,
                     };
