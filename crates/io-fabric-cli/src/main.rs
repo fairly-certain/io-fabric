@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod bench_live;
 mod daemon;
 mod live;
 
@@ -267,6 +268,18 @@ enum Command {
         /// Simulated DSP sweep duration and QUIC frame budget in milliseconds.
         #[arg(long, default_value_t = 1500)]
         duration_ms: u64,
+        /// Probe a live remote `io-fabric daemon` at `IP:PORT` instead of running the offline suite.
+        #[arg(long)]
+        peer: Option<SocketAddr>,
+        /// Expected remote peer 64-hex `ML-DSA-65` SPKI fingerprint for mutual TLS 1.3 pinning.
+        #[arg(long)]
+        pin: Option<String>,
+        /// Number of live QUIC RTT probe samples when `--peer` is set.
+        #[arg(long, default_value_t = bench_live::DEFAULT_LIVE_SAMPLES)]
+        samples: usize,
+        /// Number of 5 ms `IOA2` DTX silence packets in the live pacing burst when `--peer` is set.
+        #[arg(long, default_value_t = bench_live::DEFAULT_LIVE_BURST)]
+        burst: usize,
     },
     /// Simulate a 3-device desk (Linux <-> Mac with `FreeBuds` 7i <-> iPad) across all 3 handoff tiers.
     Sim {
@@ -511,7 +524,22 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Serve { bind, audio } => run_serve(bind, audio.into()).await,
         Command::Patch { connect, audio } => run_patch(connect, audio.into()).await,
-        Command::Bench { json, duration_ms } => bench::run_bench(json, duration_ms).await,
+        Command::Bench {
+            json,
+            duration_ms,
+            peer,
+            pin,
+            samples,
+            burst,
+        } => {
+            if let Some(peer_addr) = peer {
+                bench_live::run_live_peer_bench(json, peer_addr, pin, samples, burst).await
+            } else if pin.is_some() {
+                Err("--pin requires --peer <ADDR>".to_owned())
+            } else {
+                bench::run_bench(json, duration_ms).await
+            }
+        }
         Command::Sim { json } => run_desk_sim(json),
         Command::BtPlan {
             from,
@@ -1075,6 +1103,42 @@ mod tests {
                 assert!(!spec.adaptive);
             }
             other => panic!("expected Command::Connect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_live_bench_command() {
+        let hex_pin = "ab".repeat(32);
+        let cli = Cli::try_parse_from([
+            "io-fabric",
+            "bench",
+            "--peer",
+            "127.0.0.1:45454",
+            "--pin",
+            &hex_pin,
+            "--samples",
+            "100",
+            "--burst",
+            "100",
+            "--json",
+        ])
+        .expect("parse live bench");
+        match cli.command {
+            Command::Bench {
+                json,
+                peer,
+                pin,
+                samples,
+                burst,
+                ..
+            } => {
+                assert!(json);
+                assert_eq!(peer, Some("127.0.0.1:45454".parse().expect("socket addr")));
+                assert_eq!(pin.as_deref(), Some(hex_pin.as_str()));
+                assert_eq!(samples, 100);
+                assert_eq!(burst, 100);
+            }
+            other => panic!("expected Command::Bench, got {other:?}"),
         }
     }
 }

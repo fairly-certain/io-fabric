@@ -6,8 +6,8 @@ use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
     AdaptiveJitterConfig, AudioCodec, AudioMixer, AudioStreamDecoder, DriftCompensatingRing,
-    LockFreeAudioInput, OrderedPacket, PLAYBACK_DEADMAN_MS, ReorderBuffer, ToneGenerator,
-    lock_free_audio_pair,
+    EncodedFecPacket, FecAudioReceiver, FecAudioSender, LockFreeAudioInput, OrderedPacket,
+    PLAYBACK_DEADMAN_MS, ReorderBuffer, ToneGenerator, lock_free_audio_pair,
 };
 use io_fabric_transport::{
     AudioFrame, ControlMessage, FabricConnection, PeerPinPolicy, QuicPeer, WireCodec,
@@ -35,8 +35,15 @@ const TONE_FREQ_HZ: f64 = 440.0;
 const TONE_AMPLITUDE: f64 = 0.4;
 const GLITCH_JUMP_THRESHOLD: f64 = 0.08;
 
-const DSP_SCENARIOS: [(u32, f64); 6] =
-    [(0, 0.0), (0, 1.0), (5, 0.0), (5, 1.0), (15, 0.0), (15, 1.0)];
+const DSP_SCENARIOS: [(u32, f64); 7] = [
+    (0, 0.0),
+    (0, 1.0),
+    (5, 0.0),
+    (5, 1.0),
+    (5, 2.0),
+    (15, 0.0),
+    (15, 1.0),
+];
 
 const RTT_TRACK_ID: u32 = 1;
 const BURST_TRACK_ID: u32 = 2;
@@ -52,6 +59,7 @@ pub(crate) struct BenchReport {
     pub(crate) duration_ms: u64,
     pub(crate) dsp: Vec<DspScenarioReport>,
     pub(crate) live_pipeline: Vec<LivePipelineScenarioReport>,
+    pub(crate) fec_pipeline: Vec<FecPipelineScenarioReport>,
     pub(crate) quic_loopback: QuicLoopbackReport,
     pub(crate) discovery: DiscoveryBenchReport,
 }
@@ -87,6 +95,27 @@ pub(crate) struct LivePipelineScenarioReport {
     pub(crate) out_of_order_dropped: u64,
     pub(crate) reordered_recovered: u64,
     pub(crate) gaps_declared: u64,
+    pub(crate) plc_frames: u64,
+    pub(crate) glitch_count: u64,
+    pub(crate) max_sample_jump: f64,
+    pub(crate) snr_db: f64,
+}
+
+/// Metrics for one deterministic `ReorderBuffer` + 1-packet piggyback FEC + lock-free PI ASRC scenario.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FecPipelineScenarioReport {
+    pub(crate) name: String,
+    pub(crate) jitter_ms: u32,
+    pub(crate) loss_pct: f64,
+    pub(crate) packets_sent: u64,
+    pub(crate) packets_dropped: u64,
+    pub(crate) underruns: u64,
+    pub(crate) overruns: u64,
+    pub(crate) deadman_triggers: u64,
+    pub(crate) out_of_order_dropped: u64,
+    pub(crate) reordered_recovered: u64,
+    pub(crate) gaps_declared: u64,
+    pub(crate) fec_recovered: u64,
     pub(crate) plc_frames: u64,
     pub(crate) glitch_count: u64,
     pub(crate) max_sample_jump: f64,
@@ -159,6 +188,13 @@ struct ScheduledPacket {
     pcm: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct ScheduledFecPacket {
+    arrival_ms: u64,
+    seq: u32,
+    encoded: EncodedFecPacket,
+}
+
 /// Run the full benchmark suite and print either JSON or a human-readable summary.
 pub(crate) async fn run_bench(json: bool, duration_ms: u64) -> Result<(), String> {
     let report = run_bench_suite(duration_ms).await?;
@@ -186,6 +222,11 @@ pub(crate) async fn run_bench_suite(duration_ms: u64) -> Result<BenchReport, Str
         .map(|&(jitter_ms, loss_pct)| run_live_pipeline_scenario(jitter_ms, loss_pct, validated_ms))
         .collect();
 
+    let fec_pipeline: Vec<FecPipelineScenarioReport> = DSP_SCENARIOS
+        .iter()
+        .map(|&(jitter_ms, loss_pct)| run_fec_pipeline_scenario(jitter_ms, loss_pct, validated_ms))
+        .collect();
+
     let quic_loopback = run_quic_loopback(validated_ms).await?;
     let discovery = run_discovery_bench().await?;
 
@@ -193,6 +234,7 @@ pub(crate) async fn run_bench_suite(duration_ms: u64) -> Result<BenchReport, Str
         duration_ms: validated_ms,
         dsp,
         live_pipeline,
+        fec_pipeline,
         quic_loopback,
         discovery,
     })
@@ -262,6 +304,67 @@ fn build_dsp_scenario_stream(jitter_ms: u32, loss_pct: f64, duration_ms: u64) ->
     scheduled.sort_by_key(|p| (p.arrival_ms, p.seq));
 
     DspScenarioStream {
+        prefill,
+        scheduled,
+        warmup_end_ms,
+        total_packets,
+        packets_dropped,
+    }
+}
+
+struct FecScenarioStream {
+    prefill: Vec<(u32, EncodedFecPacket)>,
+    scheduled: Vec<ScheduledFecPacket>,
+    warmup_end_ms: u64,
+    total_packets: u64,
+    packets_dropped: u64,
+}
+
+fn build_fec_scenario_stream(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> FecScenarioStream {
+    let mut prng = SplitMix64::new(PRNG_SEED);
+    let mut tone = ToneGenerator::new(TONE_FREQ_HZ, SAMPLE_RATE_HZ, CHANNELS, TONE_AMPLITUDE);
+    let mut sender = FecAudioSender::new(CHANNELS, true);
+
+    // Encode every warmup and active packet in chronological send order BEFORE simulated
+    // loss so surviving packet `seq` carries the real piggybacked FEC trailer for `seq - 1`.
+    let prefill_packets = WARMUP_PACKETS - 1;
+    let mut prefill = Vec::with_capacity(prefill_packets as usize);
+    for seq in 0..prefill_packets {
+        let pcm = tone.next_s16le_bytes(FRAMES_PER_PACKET);
+        let encoded = sender
+            .encode_s16le(seq, AudioCodec::Pcm16, &pcm)
+            .expect("deterministic 5 ms stereo FEC warmup frame fits MTU");
+        prefill.push((seq, encoded));
+    }
+
+    let warmup_end_ms = u64::from(prefill_packets) * FRAME_MS;
+    let total_packets = (duration_ms / FRAME_MS).max(20);
+    let mut packets_dropped = 0u64;
+    let mut scheduled = Vec::with_capacity(total_packets as usize);
+
+    for idx in 0..total_packets {
+        let seq = prefill_packets + idx as u32;
+        let send_ms = warmup_end_ms + idx * FRAME_MS;
+        let pcm = tone.next_s16le_bytes(FRAMES_PER_PACKET);
+        let encoded = sender
+            .encode_s16le(seq, AudioCodec::Pcm16, &pcm)
+            .expect("deterministic 5 ms stereo FEC frame fits MTU");
+        let dropped = loss_pct > 0.0 && prng.next_f64() < (loss_pct / 100.0);
+        if dropped {
+            packets_dropped = packets_dropped.saturating_add(1);
+            continue;
+        }
+        let jitter_offset_ms = u64::from(prng.next_range_inclusive(jitter_ms));
+        scheduled.push(ScheduledFecPacket {
+            arrival_ms: send_ms + jitter_offset_ms,
+            seq,
+            encoded,
+        });
+    }
+
+    scheduled.sort_by_key(|p| (p.arrival_ms, p.seq));
+
+    FecScenarioStream {
         prefill,
         scheduled,
         warmup_end_ms,
@@ -487,6 +590,146 @@ fn run_live_pipeline_scenario(
         reordered_recovered: reorder_stats.reordered_recovered,
         gaps_declared: reorder_stats.gaps_declared,
         plc_frames,
+        glitch_count,
+        max_sample_jump,
+        snr_db,
+    }
+}
+
+fn deliver_ordered_to_fec_pipeline(
+    pkt: OrderedPacket<'_>,
+    fec_dec: &mut FecAudioReceiver,
+    ring_in: &mut LockFreeAudioInput,
+    now_ms: u64,
+) {
+    let Ok(decoded) = fec_dec.decode_frame(pkt.seq, pkt.codec, pkt.flags, pkt.payload) else {
+        return;
+    };
+    if decoded.out_of_order {
+        return;
+    }
+    for frame in &decoded.recovered_or_concealed_frames {
+        ring_in.push_s16le_samples(frame, now_ms);
+    }
+    if decoded.is_dtx_silence {
+        ring_in.push_dtx_keepalive(pkt.seq, now_ms);
+    } else if let Some(samples) = &decoded.audio {
+        ring_in.push_sequenced_s16le_samples(pkt.seq, samples, now_ms);
+    }
+}
+
+fn run_fec_pipeline_scenario(
+    jitter_ms: u32,
+    loss_pct: f64,
+    duration_ms: u64,
+) -> FecPipelineScenarioReport {
+    let stream = build_fec_scenario_stream(jitter_ms, loss_pct, duration_ms);
+    let mut reorder = ReorderBuffer::default();
+    let mut decoder = FecAudioReceiver::new(SAMPLE_RATE_HZ, CHANNELS, FRAMES_PER_PACKET);
+    let (mut ring_in, mut ring_out) = lock_free_audio_pair(
+        SAMPLE_RATE_HZ,
+        SAMPLE_RATE_HZ,
+        CHANNELS,
+        AdaptiveJitterConfig {
+            min_target_ms: 40,
+            max_target_ms: 60,
+            max_ms: 140,
+            deadman_ms: PLAYBACK_DEADMAN_MS,
+            ..AdaptiveJitterConfig::default()
+        },
+    );
+    let ring_ctrl = ring_in.control();
+    let mut mixer = AudioMixer::default();
+    mixer.set_track_gain(1, 0);
+    mixer.set_track_gain(2, -60);
+
+    for (seq, encoded) in &stream.prefill {
+        let now_ms = u64::from(*seq) * FRAME_MS;
+        reorder.push_and_drain_with_flags(
+            *seq,
+            encoded.codec,
+            encoded.flags,
+            &encoded.payload,
+            now_ms,
+            |ordered| {
+                deliver_ordered_to_fec_pipeline(ordered, &mut decoder, &mut ring_in, now_ms);
+            },
+        );
+    }
+
+    let mut pulled_i16 = vec![0i16; SAMPLES_PER_PACKET];
+    let silence_i16 = vec![0i16; SAMPLES_PER_PACKET];
+    let mut mixed_i16 = vec![0i16; SAMPLES_PER_PACKET];
+    let mut steady_samples = Vec::with_capacity(stream.total_packets as usize * FRAMES_PER_PACKET);
+    let mut delivery_cursor = 0usize;
+    let mut seen_signal = false;
+    let mut warmup_skipped = 0usize;
+
+    for tick in 0..stream.total_packets {
+        let now_ms = stream.warmup_end_ms + tick * FRAME_MS;
+        while delivery_cursor < stream.scheduled.len()
+            && stream.scheduled[delivery_cursor].arrival_ms <= now_ms
+        {
+            let pkt = &stream.scheduled[delivery_cursor];
+            reorder.push_and_drain_with_flags(
+                pkt.seq,
+                pkt.encoded.codec,
+                pkt.encoded.flags,
+                &pkt.encoded.payload,
+                now_ms,
+                |ordered| {
+                    deliver_ordered_to_fec_pipeline(ordered, &mut decoder, &mut ring_in, now_ms);
+                },
+            );
+            delivery_cursor += 1;
+        }
+        reorder.flush_expired(now_ms, |ordered| {
+            deliver_ordered_to_fec_pipeline(ordered, &mut decoder, &mut ring_in, now_ms);
+        });
+
+        ring_out.pull_frames(&mut pulled_i16, now_ms);
+        mixer.mix_into(&[(1, &pulled_i16), (2, &silence_i16)], &mut mixed_i16);
+
+        for frame in mixed_i16.as_chunks::<CHANNELS>().0 {
+            let sample = f64::from(frame[0]) / 32_768.0;
+            if !seen_signal {
+                if sample.abs() > 1e-4 {
+                    seen_signal = true;
+                } else {
+                    continue;
+                }
+            }
+            if warmup_skipped < STEADY_SKIP_SAMPLES {
+                warmup_skipped += 1;
+                continue;
+            }
+            steady_samples.push(sample);
+        }
+    }
+
+    let (glitch_count, max_sample_jump) = measure_glitches(&steady_samples);
+    let snr_db = compute_block_snr_db(&steady_samples);
+    let reorder_stats = reorder.stats();
+    let decoder_stats = decoder.stats();
+    let rt_stats = ring_ctrl.stats();
+
+    FecPipelineScenarioReport {
+        name: format_dsp_scenario_name(jitter_ms, loss_pct),
+        jitter_ms,
+        loss_pct,
+        packets_sent: stream.total_packets,
+        packets_dropped: stream.packets_dropped,
+        underruns: rt_stats.base.underruns,
+        overruns: rt_stats.base.overruns,
+        deadman_triggers: rt_stats.base.deadman_silenced,
+        out_of_order_dropped: reorder_stats
+            .late_dropped
+            .saturating_add(reorder_stats.duplicates_dropped)
+            .saturating_add(rt_stats.base.out_of_order_dropped),
+        reordered_recovered: reorder_stats.reordered_recovered,
+        gaps_declared: reorder_stats.gaps_declared,
+        fec_recovered: decoder_stats.fec_recovered_frames,
+        plc_frames: decoder_stats.plc_concealed_frames,
         glitch_count,
         max_sample_jump,
         snr_db,
@@ -970,6 +1213,40 @@ fn print_human_report(report: &BenchReport) {
         );
     }
     println!();
+    println!("FEC Pipeline Matrix (ReorderBuffer + 1-Pkt Piggyback FEC + Lock-Free PI ASRC):");
+    println!(
+        "  {:<24} {:>7} {:>9} {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8}",
+        "Scenario",
+        "PktDrop",
+        "Underruns",
+        "Overruns",
+        "Deadman",
+        "OOODrop",
+        "ReordRec",
+        "FecRec",
+        "PLC",
+        "Glitches",
+        "MaxJump",
+        "SNR dB"
+    );
+    for s in &report.fec_pipeline {
+        println!(
+            "  {:<24} {:>7} {:>9} {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9.5} {:>8.2}",
+            s.name,
+            s.packets_dropped,
+            s.underruns,
+            s.overruns,
+            s.deadman_triggers,
+            s.out_of_order_dropped,
+            s.reordered_recovered,
+            s.fec_recovered,
+            s.plc_frames,
+            s.glitch_count,
+            s.max_sample_jump,
+            s.snr_db,
+        );
+    }
+    println!();
     let q = &report.quic_loopback;
     println!("QUIC ML-DSA-65 Loopback (127.0.0.1):");
     println!("  Handshake:  {:.2} ms", q.handshake_ms);
@@ -1067,11 +1344,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fec_pipeline_zero_loss_is_clean() {
+        for jitter_ms in [0, 15] {
+            let report = run_fec_pipeline_scenario(jitter_ms, 0.0, 1500);
+            assert_eq!(report.underruns, 0);
+            assert_eq!(report.glitch_count, 0);
+            assert_eq!(report.out_of_order_dropped, 0);
+            assert!(
+                report.snr_db > 35.0,
+                "expected FEC zero-loss SNR > 35 dB under {jitter_ms} ms jitter, got {:.2} dB",
+                report.snr_db
+            );
+        }
+    }
+
+    #[test]
+    fn fec_pipeline_beats_plc_on_1pct_and_2pct_loss_with_zero_underruns_and_glitches() {
+        for (jitter_ms, loss_pct) in [(0, 1.0), (5, 1.0), (15, 1.0), (5, 2.0)] {
+            let live = run_live_pipeline_scenario(jitter_ms, loss_pct, 1500);
+            let fec = run_fec_pipeline_scenario(jitter_ms, loss_pct, 1500);
+            assert!(
+                fec.fec_recovered > 0,
+                "expected fec_recovered > 0 for ({jitter_ms}ms, {loss_pct}%), got 0"
+            );
+            assert_eq!(
+                fec.underruns, 0,
+                "expected 0 underruns for ({jitter_ms}ms, {loss_pct}%), got {}",
+                fec.underruns
+            );
+            assert_eq!(
+                fec.glitch_count, 0,
+                "expected 0 glitches for ({jitter_ms}ms, {loss_pct}%), got {}",
+                fec.glitch_count
+            );
+            assert!(
+                fec.snr_db > live.snr_db,
+                "expected FEC SNR ({:.2} dB) > PLC-only SNR ({:.2} dB) for ({jitter_ms}ms, {loss_pct}%)",
+                fec.snr_db,
+                live.snr_db
+            );
+        }
+    }
+
     #[tokio::test]
     async fn full_bench_suite_executes_cleanly() {
         let report = run_bench_suite(250).await.expect("bench suite succeeds");
-        assert_eq!(report.dsp.len(), 6);
-        assert_eq!(report.live_pipeline.len(), 6);
+        assert_eq!(report.dsp.len(), 7);
+        assert_eq!(report.live_pipeline.len(), 7);
+        assert_eq!(report.fec_pipeline.len(), 7);
         assert!(report.quic_loopback.handshake_ms > 0.0);
         assert!(report.quic_loopback.rtt_samples > 0);
         assert!(report.quic_loopback.datagrams_received > 0);
@@ -1079,8 +1400,9 @@ mod tests {
 
         let encoded = serde_json::to_string(&report).expect("serialize bench report");
         let decoded: BenchReport = serde_json::from_str(&encoded).expect("deserialize report");
-        assert_eq!(decoded.dsp.len(), 6);
-        assert_eq!(decoded.live_pipeline.len(), 6);
+        assert_eq!(decoded.dsp.len(), 7);
+        assert_eq!(decoded.live_pipeline.len(), 7);
+        assert_eq!(decoded.fec_pipeline.len(), 7);
         assert_eq!(decoded.discovery.runs, 3);
         assert_eq!(
             decoded.quic_loopback.datagrams_sent,
