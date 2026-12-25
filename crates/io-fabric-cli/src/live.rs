@@ -3,18 +3,18 @@
 use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
-    AUDIO_DEADMAN_MS, DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ, DriftCompensatingRing,
-    PLAYBACK_DEADMAN_MS, RingStats, ToneGenerator,
+    AUDIO_DEADMAN_MS, AdaptiveJitterConfig, AudioCodec, AudioStreamDecoder, DEFAULT_FRAME_SAMPLES,
+    DEFAULT_SAMPLE_RATE_HZ, DtxConfig, DtxDecision, DtxGate, ImaAdpcmEncoder, LockFreeAudioOutput,
+    PLAYBACK_DEADMAN_MS, RingStats, ToneGenerator, lock_free_audio_pair,
 };
 use io_fabric_transport::{
-    AudioFrame, ControlMessage, FabricConnection, NodeFingerprint, PeerPinPolicy, QuicPeer,
-    WireCodec,
+    AUDIO_FLAG_DTX_SILENCE, AudioFrame, ControlMessage, FabricConnection, NodeFingerprint,
+    PeerPinPolicy, QuicPeer, WireCodec,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 /// Well-known track IDs for symmetric duplex audio/mic links.
 pub(crate) const TRACK_SYSTEM_AUDIO: u32 = 1;
@@ -40,10 +40,92 @@ pub(crate) struct LivePatchConfig {
     pub(crate) virtual_mic: bool,
     /// Optional gain/ducking in tenths of a dB for incoming remote audio (0 = unity, -60 = -6 dB).
     pub(crate) remote_audio_gain_tenths_db: i16,
+    /// Enable silence suppression (DTX / 2 Hz keepalive) on outgoing audio streams.
+    pub(crate) dtx: bool,
+    /// Wire audio codec (`Pcm16` for LAN fast path, `ImaAdpcm` for 4:1 compact mode).
+    pub(crate) codec: AudioCodec,
     /// Send a clean 440 Hz test sine wave instead of live capture (for loopback verification).
     pub(crate) test_tone: bool,
     /// Optional automatic lease TTL in seconds (0 = until Ctrl-C).
     pub(crate) ttl_secs: u64,
+}
+
+struct AudioTrackSender {
+    track_id: u32,
+    channels: u8,
+    codec: AudioCodec,
+    dtx_enabled: bool,
+    dtx: DtxGate,
+    adpcm: ImaAdpcmEncoder,
+    seq: u32,
+}
+
+impl AudioTrackSender {
+    fn new(track_id: u32, channels: u8, codec: AudioCodec, dtx_enabled: bool) -> Self {
+        Self {
+            track_id,
+            channels,
+            codec,
+            dtx_enabled,
+            dtx: DtxGate::new(DtxConfig::default()),
+            adpcm: ImaAdpcmEncoder::new(usize::from(channels)),
+            seq: 0,
+        }
+    }
+
+    fn wire_codec(&self) -> WireCodec {
+        match self.codec {
+            AudioCodec::Pcm16 => WireCodec::PcmS16Le,
+            AudioCodec::ImaAdpcm => WireCodec::ImaAdpcm,
+        }
+    }
+
+    fn send_s16le(&mut self, conn: &FabricConnection, pcm_bytes: &[u8], tx_count: &AtomicU64) {
+        if self.dtx_enabled {
+            match self.dtx.process_s16le(pcm_bytes) {
+                DtxDecision::Suppress => return,
+                DtxDecision::TransmitKeepalive => {
+                    let frame = AudioFrame {
+                        track_id: self.track_id,
+                        seq: self.seq,
+                        sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+                        channels: self.channels,
+                        codec: self.wire_codec(),
+                        flags: AUDIO_FLAG_DTX_SILENCE,
+                        payload: Bytes::new(),
+                    };
+                    if conn.send_audio_frame(&frame).is_ok() {
+                        self.seq = self.seq.wrapping_add(1);
+                        tx_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                DtxDecision::TransmitAudio => {}
+            }
+        }
+
+        let payload = match self.codec {
+            AudioCodec::Pcm16 => Bytes::copy_from_slice(pcm_bytes),
+            AudioCodec::ImaAdpcm => match self.adpcm.encode_s16le(pcm_bytes) {
+                Ok(encoded) => Bytes::from(encoded),
+                Err(_) => return,
+            },
+        };
+
+        let frame = AudioFrame {
+            track_id: self.track_id,
+            seq: self.seq,
+            sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+            channels: self.channels,
+            codec: self.wire_codec(),
+            flags: 0,
+            payload,
+        };
+        if conn.send_audio_frame(&frame).is_ok() {
+            self.seq = self.seq.wrapping_add(1);
+            tx_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Bind a listening `ML-DSA-65` QUIC peer and serve live duplex audio/mic patches.
@@ -195,20 +277,30 @@ where
     let tx_packets = Arc::new(AtomicU64::new(0));
     let rx_packets = Arc::new(AtomicU64::new(0));
 
-    let stereo_ring = Arc::new(Mutex::new(DriftCompensatingRing::new(
+    let (mut stereo_in, stereo_out) = lock_free_audio_pair(
+        DEFAULT_SAMPLE_RATE_HZ,
         DEFAULT_SAMPLE_RATE_HZ,
         2,
-        35,
-        140,
-        PLAYBACK_DEADMAN_MS,
-    )));
-    let mic_ring = Arc::new(Mutex::new(DriftCompensatingRing::new(
+        AdaptiveJitterConfig {
+            deadman_ms: PLAYBACK_DEADMAN_MS,
+            ..AdaptiveJitterConfig::default()
+        },
+    );
+    let stereo_ctrl = stereo_in.control();
+
+    let (mut mic_in, mic_out) = lock_free_audio_pair(
+        DEFAULT_SAMPLE_RATE_HZ,
         DEFAULT_SAMPLE_RATE_HZ,
         1,
-        25,
-        100,
-        AUDIO_DEADMAN_MS,
-    )));
+        AdaptiveJitterConfig {
+            min_target_ms: 15,
+            max_target_ms: 30,
+            max_ms: 100,
+            deadman_ms: AUDIO_DEADMAN_MS,
+            ..AdaptiveJitterConfig::default()
+        },
+    );
+    let mic_ctrl = mic_in.control();
 
     #[cfg(target_os = "macos")]
     let mac_playback = if cfg.play_remote_audio {
@@ -220,7 +312,7 @@ where
         )
         .map_err(|e| format!("failed to open macOS CoreAudio output: {e}"))?;
         println!(
-            "Playing remote audio to macOS output: {} ({} Hz direct CoreAudio ASRC)",
+            "Playing remote audio to macOS output: {} ({} Hz direct CoreAudio lock-free ASRC)",
             pb.device_name(),
             pb.output_sample_rate_hz()
         );
@@ -232,39 +324,82 @@ where
     let mut tasks = Vec::new();
 
     // 1. Start local OS receivers first so virtual devices are warm before datagrams pump.
-    spawn_platform_receivers(&cfg, start, &running, &stereo_ring, &mic_ring, &mut tasks).await?;
+    spawn_platform_receivers(&cfg, start, &running, stereo_out, mic_out, &mut tasks).await?;
 
-    // 2. Incoming QUIC datagram demuxer (sequenced push -> continuous ASRC rings).
+    // 2. Incoming QUIC datagram demuxer (codec decode + PLC + DTX -> lock-free ASRC rings).
     {
         let conn_rx = conn.clone();
         let running_rx = Arc::clone(&running);
         let rx_count = Arc::clone(&rx_packets);
-        let s_ring = Arc::clone(&stereo_ring);
-        let m_ring = Arc::clone(&mic_ring);
         #[cfg(target_os = "macos")]
         let mac_pb = mac_playback.clone();
         tasks.push(tokio::spawn(async move {
+            let mut stereo_dec =
+                AudioStreamDecoder::new(DEFAULT_SAMPLE_RATE_HZ, 2, DEFAULT_FRAME_SAMPLES);
+            let mut mic_dec =
+                AudioStreamDecoder::new(DEFAULT_SAMPLE_RATE_HZ, 1, DEFAULT_FRAME_SAMPLES);
+
             while running_rx.load(Ordering::Acquire) {
                 if let Ok(frame) = conn_rx.recv_audio_frame().await {
                     rx_count.fetch_add(1, Ordering::Relaxed);
                     let now_ms = start.elapsed().as_millis() as u64;
+                    let codec = match frame.codec {
+                        WireCodec::PcmS16Le => AudioCodec::Pcm16,
+                        WireCodec::ImaAdpcm => AudioCodec::ImaAdpcm,
+                        WireCodec::Opus => continue,
+                    };
                     if frame.track_id == TRACK_SYSTEM_AUDIO {
-                        #[cfg(target_os = "macos")]
-                        if let Some(pb) = &mac_pb {
-                            pb.push_sequenced_packet(frame.seq, &frame.payload, now_ms);
+                        let Ok(decoded) = stereo_dec.decode_frame(
+                            frame.seq,
+                            codec,
+                            frame.is_dtx_silence(),
+                            &frame.payload,
+                        ) else {
+                            continue;
+                        };
+                        if decoded.out_of_order {
                             continue;
                         }
-                        s_ring.lock().await.push_sequenced_s16le_bytes(
-                            frame.seq,
-                            &frame.payload,
-                            now_ms,
-                        );
+                        #[cfg(target_os = "macos")]
+                        if let Some(pb) = &mac_pb {
+                            for concealed in &decoded.concealed_frames {
+                                pb.push_s16le_samples(concealed, now_ms);
+                            }
+                            if decoded.is_dtx_silence {
+                                pb.push_dtx_keepalive(frame.seq, now_ms);
+                            } else if let Some(samples) = &decoded.audio {
+                                pb.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
+                            }
+                            continue;
+                        }
+                        for concealed in &decoded.concealed_frames {
+                            stereo_in.push_s16le_samples(concealed, now_ms);
+                        }
+                        if decoded.is_dtx_silence {
+                            stereo_in.push_dtx_keepalive(frame.seq, now_ms);
+                        } else if let Some(samples) = &decoded.audio {
+                            stereo_in.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
+                        }
                     } else if frame.track_id == TRACK_MIC_UPLINK {
-                        m_ring.lock().await.push_sequenced_s16le_bytes(
+                        let Ok(decoded) = mic_dec.decode_frame(
                             frame.seq,
+                            codec,
+                            frame.is_dtx_silence(),
                             &frame.payload,
-                            now_ms,
-                        );
+                        ) else {
+                            continue;
+                        };
+                        if decoded.out_of_order {
+                            continue;
+                        }
+                        for concealed in &decoded.concealed_frames {
+                            mic_in.push_s16le_samples(concealed, now_ms);
+                        }
+                        if decoded.is_dtx_silence {
+                            mic_in.push_dtx_keepalive(frame.seq, now_ms);
+                        } else if let Some(samples) = &decoded.audio {
+                            mic_in.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
+                        }
                     }
                 } else {
                     running_rx.store(false, Ordering::Release);
@@ -286,27 +421,16 @@ where
             TRACK_MIC_UPLINK
         };
         let channels: u8 = if send_stereo { 2 } else { 1 };
+        let codec = cfg.codec;
         tasks.push(tokio::spawn(async move {
             let mut tone_gen =
                 ToneGenerator::new(440.0, DEFAULT_SAMPLE_RATE_HZ, usize::from(channels), 0.15);
-            let mut seq = 0u32;
+            let mut sender = AudioTrackSender::new(track_id, channels, codec, false);
             let mut ticker = tokio::time::interval(Duration::from_millis(5));
             while running_tx.load(Ordering::Acquire) {
                 ticker.tick().await;
-                let payload = Bytes::from(tone_gen.next_s16le_bytes(DEFAULT_FRAME_SAMPLES));
-                let frame = AudioFrame {
-                    track_id,
-                    seq,
-                    sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
-                    channels,
-                    codec: WireCodec::PcmS16Le,
-                    flags: 0,
-                    payload,
-                };
-                if conn_tx.send_audio_frame(&frame).is_ok() {
-                    seq = seq.wrapping_add(1);
-                    tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+                let pcm = tone_gen.next_s16le_bytes(DEFAULT_FRAME_SAMPLES);
+                sender.send_s16le(&conn_tx, &pcm, &tx_count);
             }
         }));
     } else {
@@ -343,15 +467,15 @@ where
                         if let Some(pb) = &mac_playback {
                             pb.stats()
                         } else {
-                            stereo_ring.lock().await.stats()
+                            stereo_ctrl.ring_stats()
                         }
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        stereo_ring.lock().await.stats()
+                        stereo_ctrl.ring_stats()
                     }
                 };
-                let m_stats = mic_ring.lock().await.stats();
+                let m_stats = mic_ctrl.ring_stats();
                 on_stats(SessionStats {
                     rtt_ms: conn.rtt().as_millis() as u32,
                     tx_packets: tx_packets.load(Ordering::Relaxed),
@@ -368,8 +492,8 @@ where
     if let Some(pb) = &mac_playback {
         pb.revoke();
     }
-    stereo_ring.lock().await.revoke();
-    mic_ring.lock().await.revoke();
+    stereo_ctrl.revoke();
+    mic_ctrl.revoke();
     conn.close(b"lease_revoked");
     for handle in tasks {
         handle.abort();
@@ -398,26 +522,16 @@ fn spawn_platform_senders(
         let conn_tx = conn.clone();
         let running_tx = Arc::clone(running);
         let tx_count = Arc::clone(tx_packets);
+        let codec = cfg.codec;
+        let dtx = cfg.dtx;
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2 * 2]; // 5 ms stereo S16LE = 960 B
-            let mut seq = 0u32;
+            let mut sender = AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx);
             while running_tx.load(Ordering::Acquire) {
                 if cap.read_exact(&mut buf).await.is_err() {
                     break;
                 }
-                let frame = AudioFrame {
-                    track_id: TRACK_SYSTEM_AUDIO,
-                    seq,
-                    sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
-                    channels: 2,
-                    codec: WireCodec::PcmS16Le,
-                    flags: 0,
-                    payload: Bytes::copy_from_slice(&buf),
-                };
-                if conn_tx.send_audio_frame(&frame).is_ok() {
-                    seq = seq.wrapping_add(1);
-                    tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+                sender.send_s16le(&conn_tx, &buf, &tx_count);
             }
         }));
     }
@@ -429,26 +543,16 @@ fn spawn_platform_senders(
         let conn_tx = conn.clone();
         let running_tx = Arc::clone(running);
         let tx_count = Arc::clone(tx_packets);
+        let codec = cfg.codec;
+        let dtx = cfg.dtx;
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2]; // 5 ms mono S16LE = 480 B
-            let mut seq = 0u32;
+            let mut sender = AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx);
             while running_tx.load(Ordering::Acquire) {
                 if cap.read_exact(&mut buf).await.is_err() {
                     break;
                 }
-                let frame = AudioFrame {
-                    track_id: TRACK_MIC_UPLINK,
-                    seq,
-                    sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
-                    channels: 1,
-                    codec: WireCodec::PcmS16Le,
-                    flags: 0,
-                    payload: Bytes::copy_from_slice(&buf),
-                };
-                if conn_tx.send_audio_frame(&frame).is_ok() {
-                    seq = seq.wrapping_add(1);
-                    tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+                sender.send_s16le(&conn_tx, &buf, &tx_count);
             }
         }));
     }
@@ -476,25 +580,15 @@ fn spawn_platform_senders(
         let conn_tx = conn.clone();
         let running_tx = Arc::clone(running);
         let tx_count = Arc::clone(tx_packets);
+        let codec = cfg.codec;
+        let dtx = cfg.dtx;
         tasks.push(tokio::spawn(async move {
-            let mut seq = 0u32;
+            let mut sender = AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx);
             while running_tx.load(Ordering::Acquire) {
                 let Some(pcm) = cap.recv_frame().await else {
                     break;
                 };
-                let frame = AudioFrame {
-                    track_id: TRACK_MIC_UPLINK,
-                    seq,
-                    sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
-                    channels: 1,
-                    codec: WireCodec::PcmS16Le,
-                    flags: 0,
-                    payload: Bytes::from(pcm),
-                };
-                if conn_tx.send_audio_frame(&frame).is_ok() {
-                    seq = seq.wrapping_add(1);
-                    tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+                sender.send_s16le(&conn_tx, &pcm, &tx_count);
             }
         }));
     }
@@ -523,8 +617,8 @@ async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
     start: Instant,
     running: &Arc<AtomicBool>,
-    stereo_ring: &Arc<Mutex<DriftCompensatingRing>>,
-    mic_ring: &Arc<Mutex<DriftCompensatingRing>>,
+    mut stereo_out: LockFreeAudioOutput,
+    mut mic_out: LockFreeAudioOutput,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     use io_fabric_audio::AudioMixer;
@@ -534,7 +628,6 @@ async fn spawn_platform_receivers(
         let mut playback =
             LinuxAudioPlayback::spawn(cfg.out_device.as_deref(), DEFAULT_SAMPLE_RATE_HZ, 2)
                 .map_err(|e| format!("failed to start Linux playback: {e}"))?;
-        let ring = Arc::clone(stereo_ring);
         let running_p = Arc::clone(running);
         let gain_db = cfg.remote_audio_gain_tenths_db;
         tasks.push(tokio::spawn(async move {
@@ -547,7 +640,7 @@ async fn spawn_platform_receivers(
             while running_p.load(Ordering::Acquire) {
                 ticker.tick().await;
                 let now_ms = start.elapsed().as_millis() as u64;
-                ring.lock().await.pull_frames(&mut raw, now_ms);
+                stereo_out.pull_frames(&mut raw, now_ms);
                 mixer.mix_into(&[(TRACK_SYSTEM_AUDIO, &raw)], &mut out_pcm);
                 for (dst, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(out_pcm.iter()) {
                     *dst = sample.to_le_bytes();
@@ -572,7 +665,6 @@ async fn spawn_platform_receivers(
             "Created zero-root PipeWire virtual mic: {} (\"IO Fabric Microphone\")",
             vmic.node_name()
         );
-        let ring = Arc::clone(mic_ring);
         let running_m = Arc::clone(running);
         tasks.push(tokio::spawn(async move {
             let mut raw = vec![0i16; DEFAULT_FRAME_SAMPLES];
@@ -581,7 +673,7 @@ async fn spawn_platform_receivers(
             while running_m.load(Ordering::Acquire) {
                 ticker.tick().await;
                 let now_ms = start.elapsed().as_millis() as u64;
-                ring.lock().await.pull_frames(&mut raw, now_ms);
+                mic_out.pull_frames(&mut raw, now_ms);
                 for (dst, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(raw.iter()) {
                     *dst = sample.to_le_bytes();
                 }
@@ -602,8 +694,8 @@ async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
     _start: Instant,
     _running: &Arc<AtomicBool>,
-    _stereo_ring: &Arc<Mutex<DriftCompensatingRing>>,
-    _mic_ring: &Arc<Mutex<DriftCompensatingRing>>,
+    _stereo_out: LockFreeAudioOutput,
+    _mic_out: LockFreeAudioOutput,
     _tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     if cfg.virtual_mic {
@@ -619,8 +711,8 @@ async fn spawn_platform_receivers(
     _cfg: &LivePatchConfig,
     _start: Instant,
     _running: &Arc<AtomicBool>,
-    _stereo_ring: &Arc<Mutex<DriftCompensatingRing>>,
-    _mic_ring: &Arc<Mutex<DriftCompensatingRing>>,
+    _stereo_out: LockFreeAudioOutput,
+    _mic_out: LockFreeAudioOutput,
     _tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     Ok(())
