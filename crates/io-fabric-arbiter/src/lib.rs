@@ -13,7 +13,7 @@ pub mod arbiter;
 pub mod focus;
 
 pub use arbiter::{
-    ArbiterError, BestMicConfig, DeskRoutePlan, HandoffDecision, LeaseArbiter, RoleBinding,
+    ArbiterError, BestMicConfig, DeskRoutePlan, HandoffDecision, LeaseArbiter, RouteRule,
     virtual_endpoint,
 };
 pub use focus::{FocusError, FocusTransition, SpatialFocusGraph};

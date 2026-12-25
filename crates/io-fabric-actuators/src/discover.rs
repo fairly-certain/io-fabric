@@ -39,7 +39,7 @@ pub fn discover_local_manifest(
         if let Some(sinks) = run_cmd("pactl", &["list", "short", "sinks"]) {
             endpoints.extend(parse_linux_pactl_short(
                 &sinks,
-                EndpointKind::AudioOut,
+                &EndpointKind::AudioOut,
                 EndpointDirection::Sink,
                 default_sink.as_deref(),
             ));
@@ -47,7 +47,7 @@ pub fn discover_local_manifest(
         if let Some(sources) = run_cmd("pactl", &["list", "short", "sources"]) {
             endpoints.extend(parse_linux_pactl_short(
                 &sources,
-                EndpointKind::AudioIn,
+                &EndpointKind::AudioIn,
                 EndpointDirection::Source,
                 default_source.as_deref(),
             ));
@@ -87,7 +87,7 @@ pub fn discover_local_manifest(
 /// Parse `pactl list short sinks` or `pactl list short sources` into typed [`EndpointDescriptor`]s.
 pub fn parse_linux_pactl_short(
     stdout: &str,
-    kind: EndpointKind,
+    kind: &EndpointKind,
     direction: EndpointDirection,
     default_name: Option<&str>,
 ) -> Vec<EndpointDescriptor> {
@@ -99,7 +99,7 @@ pub fn parse_linux_pactl_short(
         }
         let name = cols[1].trim();
         // Skip PipeWire monitor mirror sources when listing physical microphones.
-        if kind == EndpointKind::AudioIn && name.ends_with(".monitor") {
+        if *kind == EndpointKind::AudioIn && name.ends_with(".monitor") {
             continue;
         }
         let Ok(id) = EndpointId::new(sanitise_id(name)) else {
@@ -110,11 +110,12 @@ pub fn parse_linux_pactl_short(
         out.push(EndpointDescriptor {
             id,
             label: name.to_owned(),
-            kind,
+            kind: kind.clone(),
             direction,
             supports_virtual_injection: name.contains("plugged") || name.contains("io-fabric"),
             audio_format,
             bluetooth_mac,
+            tags: Vec::new(),
             is_default: default_name == Some(name),
         });
     }
@@ -200,6 +201,7 @@ pub fn parse_macos_spaudio_json(json_str: &str) -> Result<Vec<EndpointDescriptor
                         codec: AudioCodec::Opus10ms,
                     }),
                     bluetooth_mac: is_bt.then(|| "macos-bluetooth-paired".to_owned()),
+                    tags: Vec::new(),
                     is_default,
                 });
             }
@@ -225,6 +227,7 @@ pub fn parse_macos_spaudio_json(json_str: &str) -> Result<Vec<EndpointDescriptor
                         codec: AudioCodec::Opus5ms,
                     }),
                     bluetooth_mac: is_bt.then(|| "macos-bluetooth-paired".to_owned()),
+                    tags: Vec::new(),
                     is_default,
                 });
             }
@@ -233,7 +236,7 @@ pub fn parse_macos_spaudio_json(json_str: &str) -> Result<Vec<EndpointDescriptor
     Ok(out)
 }
 
-fn parse_pactl_sample_spec(spec: &str, kind: EndpointKind) -> AudioFormat {
+fn parse_pactl_sample_spec(spec: &str, kind: &EndpointKind) -> AudioFormat {
     let mut channels = 2u8;
     let mut sample_rate_hz = 48_000u32;
     for token in spec.split_whitespace() {
@@ -251,7 +254,7 @@ fn parse_pactl_sample_spec(spec: &str, kind: EndpointKind) -> AudioFormat {
     AudioFormat {
         sample_rate_hz,
         channels,
-        codec: if kind == EndpointKind::AudioIn {
+        codec: if *kind == EndpointKind::AudioIn {
             AudioCodec::Opus5ms
         } else {
             AudioCodec::Opus10ms
@@ -316,7 +319,7 @@ mod tests {
 ";
         let eps = parse_linux_pactl_short(
             sinks,
-            EndpointKind::AudioOut,
+            &EndpointKind::AudioOut,
             EndpointDirection::Sink,
             Some("alsa_output.pci-0000_c4_00.6.analog-stereo"),
         );

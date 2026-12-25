@@ -137,7 +137,10 @@ impl OsKind {
 }
 
 /// Typed peripheral / I/O endpoint category.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Open-ended via [`EndpointKind::Custom`] so arbitrary devices (foot pedals,
+/// capture cards, sensors, multi-camera rigs) never hit a closed enum wall.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndpointKind {
     AudioOut,
@@ -153,6 +156,7 @@ pub enum EndpointKind {
     BluetoothActuator,
     UsbGadgetBridge,
     SemanticTap,
+    Custom(String),
 }
 
 /// Dataflow direction of an endpoint.
@@ -207,7 +211,85 @@ pub struct EndpointDescriptor {
     /// Optional Bluetooth MAC address if this audio endpoint is backed by a BT headset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bluetooth_mac: Option<String>,
+    /// Arbitrary user or hardware tags (e.g. `["desk-cam", "top-down"]`, `["boom-mic"]`)
+    /// so peers with multiple similar devices can be selected without hardcoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     pub is_default: bool,
+}
+
+/// Non-dogmatic selector matching zero, one, or many endpoints across any combination of peers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointSelector {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<EndpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EndpointKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_tags: Vec<String>,
+    #[serde(default)]
+    pub default_only: bool,
+}
+
+impl EndpointSelector {
+    /// Select one exact `(peer, endpoint_id)` pair.
+    pub fn exact(peer: PeerId, endpoint_id: EndpointId) -> Self {
+        Self {
+            peer: Some(peer),
+            endpoint_id: Some(endpoint_id),
+            ..Self::default()
+        }
+    }
+
+    /// Select all endpoints of `kind` across the mesh.
+    pub fn by_kind(kind: EndpointKind) -> Self {
+        Self {
+            kind: Some(kind),
+            ..Self::default()
+        }
+    }
+
+    /// Check whether `(peer, descriptor)` matches every constraint on this selector.
+    pub fn matches(&self, peer: &PeerId, ep: &EndpointDescriptor) -> bool {
+        if let Some(p) = &self.peer
+            && p != peer
+        {
+            return false;
+        }
+        if let Some(id) = &self.endpoint_id
+            && id != &ep.id
+        {
+            return false;
+        }
+        if let Some(kind) = &self.kind
+            && kind != &ep.kind
+        {
+            return false;
+        }
+        if let Some(needle) = &self.label_contains
+            && !ep
+                .label
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if !self
+            .required_tags
+            .iter()
+            .all(|tag| ep.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+        {
+            return false;
+        }
+        if self.default_only && !ep.is_default {
+            return false;
+        }
+        true
+    }
 }
 
 /// Full capability snapshot advertised by a peer to the fabric arbiter.
@@ -252,7 +334,7 @@ pub struct AdjacencyLink {
     pub to: PeerId,
 }
 
-/// Per-endpoint routing policy (separate for headphones vs mic vs camera).
+/// Per-rule routing policy (independent for every endpoint or group of endpoints).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RoutingPolicy {
@@ -261,11 +343,11 @@ pub enum RoutingPolicy {
     MixAll { duck_unfocused_tenths_db: i16 },
     /// Move the endpoint immediately whenever cursor/keyboard focus changes.
     FollowFocus,
-    /// Follow cursor focus when idle, but auto-pin when an active call or recording holds
-    /// the endpoint so glancing at another monitor never hijacks a live meeting.
+    /// Follow cursor focus when idle, but auto-pin this specific rule when an active call
+    /// or recording holds the endpoint so glancing at another monitor never hijacks it.
     FollowFocusUnlessBusy,
-    /// Pin this endpoint strictly to one explicit target peer regardless of cursor focus.
-    Pinned { target: PeerId },
+    /// Pin this rule strictly to one or more explicit target peers (N-to-M fan-out).
+    Pinned { targets: Vec<PeerId> },
     /// Elect the highest-clarity physical microphone across nearby devices per utterance.
     AutoBestMic,
 }

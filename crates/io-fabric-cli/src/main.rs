@@ -5,11 +5,11 @@
 
 use clap::{Parser, Subcommand};
 use io_fabric_actuators::{discover_local_manifest, plan_bluetooth_swap};
-use io_fabric_arbiter::{LeaseArbiter, RoleBinding, virtual_endpoint};
+use io_fabric_arbiter::{LeaseArbiter, RouteRule, virtual_endpoint};
 use io_fabric_protocol::{
     AudioCodec, AudioFormat, BluetoothDeviceInfo, CapabilityManifest, EgressScope,
-    EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, LeaseSpec, MediaPrivacyMode,
-    MicSignalReport, OsKind, PeerId, RoutingPolicy, SpatialEdge,
+    EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, EndpointSelector, LeaseSpec,
+    MediaPrivacyMode, MicSignalReport, OsKind, PeerId, RoutingPolicy, SpatialEdge,
 };
 use std::process::ExitCode;
 
@@ -171,6 +171,7 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
                     codec: AudioCodec::Opus10ms,
                 }),
                 bluetooth_mac: Some(bt_mac.clone()),
+                tags: vec!["headset".to_owned()],
                 is_default: true,
             },
             EndpointDescriptor {
@@ -185,6 +186,7 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
                     codec: AudioCodec::Opus5ms,
                 }),
                 bluetooth_mac: None,
+                tags: vec!["primary-mic".to_owned()],
                 is_default: false,
             },
         ],
@@ -231,6 +233,7 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
             supports_virtual_injection: false,
             audio_format: None,
             bluetooth_mac: None,
+            tags: Vec::new(),
             is_default: true,
         }],
         bluetooth_devices: vec![BluetoothDeviceInfo {
@@ -250,20 +253,22 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
         .link_peers(mac.clone(), SpatialEdge::Right, ipad.clone())
         .map_err(|e| e.to_string())?;
 
-    arbiter.set_role(RoleBinding {
-        role_name: "headphones".to_owned(),
-        kind: EndpointKind::AudioOut,
-        anchor_peer: mac.clone(),
-        anchor_endpoint: EndpointId::new("freebuds-7i-out").map_err(|e| e.to_string())?,
+    arbiter.set_rule(RouteRule {
+        rule_id: "headphones".to_owned(),
+        selector: EndpointSelector::exact(
+            mac.clone(),
+            EndpointId::new("freebuds-7i-out").map_err(|e| e.to_string())?,
+        ),
         policy: RoutingPolicy::MixAll {
             duck_unfocused_tenths_db: -60,
         },
     });
-    arbiter.set_role(RoleBinding {
-        role_name: "microphone".to_owned(),
-        kind: EndpointKind::AudioIn,
-        anchor_peer: mac.clone(),
-        anchor_endpoint: EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+    arbiter.set_rule(RouteRule {
+        rule_id: "microphone".to_owned(),
+        selector: EndpointSelector::exact(
+            mac.clone(),
+            EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        ),
         policy: RoutingPolicy::FollowFocusUnlessBusy,
     });
 
@@ -274,8 +279,8 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
 
     // Scenario 2: Zoom call starts on Mac while cursor stays on Linux -> mic auto-pins to Mac.
     arbiter.set_endpoint_busy(
-        mac.clone(),
-        EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        &mac,
+        &EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
         true,
     );
     let s3_call_pinned = arbiter.evaluate_desk(3_000);
@@ -283,14 +288,14 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
     // Scenario 3: Call ends, user clicks iPad to listen natively -> Tier 1 Bluetooth handoff,
     // while MacBook Pro mic stays routed to Linux!
     arbiter.set_endpoint_busy(
-        mac.clone(),
-        EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        &mac,
+        &EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
         false,
     );
-    arbiter.set_role_policy(
+    arbiter.set_rule_policy(
         "headphones",
         RoutingPolicy::Pinned {
-            target: ipad.clone(),
+            targets: vec![ipad.clone()],
         },
     );
     let s4_asymmetric_ipad = arbiter.evaluate_desk(4_000);
@@ -350,12 +355,12 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
             s1_mac.actions.len()
         );
         println!(
-            "2. Drag left to linux: focused={}, mic_pinned={:?}",
-            s2_linux.focused_peer, s2_linux.mic_pinned_peer
+            "2. Drag left to linux: focused={}, pinned_rules={:?}",
+            s2_linux.focused_peer, s2_linux.pinned_rules
         );
         println!(
-            "3. Call starts on mac: focused={}, mic_pinned={:?} (auto-pinned!)",
-            s3_call_pinned.focused_peer, s3_call_pinned.mic_pinned_peer
+            "3. Call starts on mac: focused={}, pinned_rules={:?} (auto-pinned!)",
+            s3_call_pinned.focused_peer, s3_call_pinned.pinned_rules
         );
         println!("4. Asymmetric iPad audio + Linux mic:");
         for d in &s4_asymmetric_ipad.handoff_decisions {
