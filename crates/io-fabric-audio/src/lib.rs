@@ -1,5 +1,6 @@
 //! Real-time audio DSP (lock-free `rtrb` SPSC datapath, adaptive PI cubic ASRC jitter buffer,
-//! 40 ms privacy deadman, DTX silence suppression, IMA-ADPCM compact codec + PLC, N-track mixer)
+//! fixed-size sequence reorder buffer, 40 ms privacy deadman, DTX silence suppression, IMA-ADPCM
+//! compact codec + PLC, N-track mixer)
 //! and OS audio backends (Linux `PipeWire` native & zero-root CLI virtual mic/capture/playback,
 //! macOS native `CoreAudio` via `cpal` + macOS 14.2+ `CoreAudio` Process Tap system-audio capture).
 
@@ -8,6 +9,7 @@
 pub mod codec;
 pub mod dtx;
 pub mod mixer;
+pub mod reorder;
 pub mod ring;
 pub mod rt;
 pub mod tone;
@@ -28,6 +30,9 @@ pub use codec::{
 };
 pub use dtx::{DtxConfig, DtxDecision, DtxGate, DtxStats};
 pub use mixer::{AudioMixer, tenths_db_to_linear};
+pub use reorder::{
+    DEFAULT_REORDER_HOLD_MS, OrderedPacket, REORDER_SLOTS, ReorderBuffer, ReorderStats,
+};
 pub use ring::{
     AUDIO_DEADMAN_MS, DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ, DriftCompensatingRing,
     PLAYBACK_DEADMAN_MS, RingStats,

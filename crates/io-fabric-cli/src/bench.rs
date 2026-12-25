@@ -4,7 +4,11 @@
 
 use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
-use io_fabric_audio::{AudioMixer, DriftCompensatingRing, PLAYBACK_DEADMAN_MS, ToneGenerator};
+use io_fabric_audio::{
+    AdaptiveJitterConfig, AudioCodec, AudioMixer, AudioStreamDecoder, DriftCompensatingRing,
+    LockFreeAudioInput, OrderedPacket, PLAYBACK_DEADMAN_MS, ReorderBuffer, ToneGenerator,
+    lock_free_audio_pair,
+};
 use io_fabric_transport::{
     AudioFrame, ControlMessage, FabricConnection, PeerPinPolicy, QuicPeer, WireCodec,
 };
@@ -47,6 +51,7 @@ const DISCOVERY_RUNS: usize = 3;
 pub(crate) struct BenchReport {
     pub(crate) duration_ms: u64,
     pub(crate) dsp: Vec<DspScenarioReport>,
+    pub(crate) live_pipeline: Vec<LivePipelineScenarioReport>,
     pub(crate) quic_loopback: QuicLoopbackReport,
     pub(crate) discovery: DiscoveryBenchReport,
 }
@@ -63,6 +68,26 @@ pub(crate) struct DspScenarioReport {
     pub(crate) overruns: u64,
     pub(crate) deadman_triggers: u64,
     pub(crate) out_of_order_dropped: u64,
+    pub(crate) glitch_count: u64,
+    pub(crate) max_sample_jump: f64,
+    pub(crate) snr_db: f64,
+}
+
+/// Metrics for one deterministic `ReorderBuffer` + PLC + lock-free PI ASRC scenario.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LivePipelineScenarioReport {
+    pub(crate) name: String,
+    pub(crate) jitter_ms: u32,
+    pub(crate) loss_pct: f64,
+    pub(crate) packets_sent: u64,
+    pub(crate) packets_dropped: u64,
+    pub(crate) underruns: u64,
+    pub(crate) overruns: u64,
+    pub(crate) deadman_triggers: u64,
+    pub(crate) out_of_order_dropped: u64,
+    pub(crate) reordered_recovered: u64,
+    pub(crate) gaps_declared: u64,
+    pub(crate) plc_frames: u64,
     pub(crate) glitch_count: u64,
     pub(crate) max_sample_jump: f64,
     pub(crate) snr_db: f64,
@@ -156,12 +181,18 @@ pub(crate) async fn run_bench_suite(duration_ms: u64) -> Result<BenchReport, Str
         .map(|&(jitter_ms, loss_pct)| run_dsp_scenario(jitter_ms, loss_pct, validated_ms))
         .collect();
 
+    let live_pipeline: Vec<LivePipelineScenarioReport> = DSP_SCENARIOS
+        .iter()
+        .map(|&(jitter_ms, loss_pct)| run_live_pipeline_scenario(jitter_ms, loss_pct, validated_ms))
+        .collect();
+
     let quic_loopback = run_quic_loopback(validated_ms).await?;
     let discovery = run_discovery_bench().await?;
 
     Ok(BenchReport {
         duration_ms: validated_ms,
         dsp,
+        live_pipeline,
         quic_loopback,
         discovery,
     })
@@ -185,21 +216,24 @@ fn format_dsp_scenario_name(jitter_ms: u32, loss_pct: f64) -> String {
     format!("jitter_{jitter_ms}ms_loss_{loss_label}pct")
 }
 
-fn run_dsp_scenario(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScenarioReport {
+struct DspScenarioStream {
+    prefill: Vec<Vec<u8>>,
+    scheduled: Vec<ScheduledPacket>,
+    warmup_end_ms: u64,
+    total_packets: u64,
+    packets_dropped: u64,
+}
+
+fn build_dsp_scenario_stream(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScenarioStream {
     let mut prng = SplitMix64::new(PRNG_SEED);
     let mut tone = ToneGenerator::new(TONE_FREQ_HZ, SAMPLE_RATE_HZ, CHANNELS, TONE_AMPLITUDE);
-    let mut ring =
-        DriftCompensatingRing::new(SAMPLE_RATE_HZ, CHANNELS, 35, 140, PLAYBACK_DEADMAN_MS);
-    let mut mixer = AudioMixer::default();
-    mixer.set_track_gain(1, 0);
-    mixer.set_track_gain(2, -60);
 
     // Pre-buffer warmup: 6 clean 5 ms packets (30 ms) so tick 0's arrival brings occupancy
     // right to the 35 ms target_frames before the first pull.
     let prefill_packets = WARMUP_PACKETS - 1;
-    for seq in 0..prefill_packets {
-        let pcm = tone.next_s16le_bytes(FRAMES_PER_PACKET);
-        ring.push_sequenced_s16le_bytes(seq, &pcm, u64::from(seq) * FRAME_MS);
+    let mut prefill = Vec::with_capacity(prefill_packets as usize);
+    for _ in 0..prefill_packets {
+        prefill.push(tone.next_s16le_bytes(FRAMES_PER_PACKET));
     }
 
     let warmup_end_ms = u64::from(prefill_packets) * FRAME_MS;
@@ -227,18 +261,41 @@ fn run_dsp_scenario(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScena
     // Deliver packets in chronological arrival order so jitter can trigger real reordering.
     scheduled.sort_by_key(|p| (p.arrival_ms, p.seq));
 
+    DspScenarioStream {
+        prefill,
+        scheduled,
+        warmup_end_ms,
+        total_packets,
+        packets_dropped,
+    }
+}
+
+fn run_dsp_scenario(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScenarioReport {
+    let stream = build_dsp_scenario_stream(jitter_ms, loss_pct, duration_ms);
+    let mut ring =
+        DriftCompensatingRing::new(SAMPLE_RATE_HZ, CHANNELS, 35, 140, PLAYBACK_DEADMAN_MS);
+    let mut mixer = AudioMixer::default();
+    mixer.set_track_gain(1, 0);
+    mixer.set_track_gain(2, -60);
+
+    for (seq, pcm) in stream.prefill.iter().enumerate() {
+        ring.push_sequenced_s16le_bytes(seq as u32, pcm, seq as u64 * FRAME_MS);
+    }
+
     let mut pulled_i16 = vec![0i16; SAMPLES_PER_PACKET];
     let silence_i16 = vec![0i16; SAMPLES_PER_PACKET];
     let mut mixed_i16 = vec![0i16; SAMPLES_PER_PACKET];
-    let mut steady_samples = Vec::with_capacity(total_packets as usize * FRAMES_PER_PACKET);
+    let mut steady_samples = Vec::with_capacity(stream.total_packets as usize * FRAMES_PER_PACKET);
     let mut delivery_cursor = 0usize;
     let mut seen_signal = false;
     let mut warmup_skipped = 0usize;
 
-    for tick in 0..total_packets {
-        let now_ms = warmup_end_ms + tick * FRAME_MS;
-        while delivery_cursor < scheduled.len() && scheduled[delivery_cursor].arrival_ms <= now_ms {
-            let pkt = &scheduled[delivery_cursor];
+    for tick in 0..stream.total_packets {
+        let now_ms = stream.warmup_end_ms + tick * FRAME_MS;
+        while delivery_cursor < stream.scheduled.len()
+            && stream.scheduled[delivery_cursor].arrival_ms <= now_ms
+        {
+            let pkt = &stream.scheduled[delivery_cursor];
             ring.push_sequenced_s16le_bytes(pkt.seq, &pkt.pcm, now_ms);
             delivery_cursor += 1;
         }
@@ -271,12 +328,165 @@ fn run_dsp_scenario(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScena
         name: format_dsp_scenario_name(jitter_ms, loss_pct),
         jitter_ms,
         loss_pct,
-        packets_sent: total_packets,
-        packets_dropped,
+        packets_sent: stream.total_packets,
+        packets_dropped: stream.packets_dropped,
         underruns: stats.underruns,
         overruns: stats.overruns,
         deadman_triggers: stats.deadman_silenced,
         out_of_order_dropped: stats.out_of_order_dropped,
+        glitch_count,
+        max_sample_jump,
+        snr_db,
+    }
+}
+
+fn deliver_ordered_to_live_pipeline(
+    pkt: OrderedPacket<'_>,
+    stream_dec: &mut AudioStreamDecoder,
+    ring_in: &mut LockFreeAudioInput,
+    now_ms: u64,
+    plc_frames: &mut u64,
+) {
+    let Ok(decoded) = stream_dec.decode_frame(pkt.seq, pkt.codec, pkt.is_dtx_silence, pkt.payload)
+    else {
+        return;
+    };
+    if decoded.out_of_order {
+        return;
+    }
+    *plc_frames = plc_frames.saturating_add(decoded.concealed_frames.len() as u64);
+    for concealed in &decoded.concealed_frames {
+        ring_in.push_s16le_samples(concealed, now_ms);
+    }
+    if decoded.is_dtx_silence {
+        ring_in.push_dtx_keepalive(pkt.seq, now_ms);
+    } else if let Some(samples) = &decoded.audio {
+        ring_in.push_sequenced_s16le_samples(pkt.seq, samples, now_ms);
+    }
+}
+
+fn run_live_pipeline_scenario(
+    jitter_ms: u32,
+    loss_pct: f64,
+    duration_ms: u64,
+) -> LivePipelineScenarioReport {
+    let stream = build_dsp_scenario_stream(jitter_ms, loss_pct, duration_ms);
+    let mut reorder = ReorderBuffer::default();
+    let mut decoder = AudioStreamDecoder::new(SAMPLE_RATE_HZ, CHANNELS, FRAMES_PER_PACKET);
+    let (mut ring_in, mut ring_out) = lock_free_audio_pair(
+        SAMPLE_RATE_HZ,
+        SAMPLE_RATE_HZ,
+        CHANNELS,
+        AdaptiveJitterConfig {
+            min_target_ms: 40,
+            max_target_ms: 60,
+            max_ms: 140,
+            deadman_ms: PLAYBACK_DEADMAN_MS,
+            ..AdaptiveJitterConfig::default()
+        },
+    );
+    let ring_ctrl = ring_in.control();
+    let mut mixer = AudioMixer::default();
+    mixer.set_track_gain(1, 0);
+    mixer.set_track_gain(2, -60);
+
+    let mut plc_frames = 0u64;
+    for (seq, pcm) in stream.prefill.iter().enumerate() {
+        let now_ms = seq as u64 * FRAME_MS;
+        reorder.push_and_drain(seq as u32, AudioCodec::Pcm16, false, pcm, now_ms, |pkt| {
+            deliver_ordered_to_live_pipeline(
+                pkt,
+                &mut decoder,
+                &mut ring_in,
+                now_ms,
+                &mut plc_frames,
+            );
+        });
+    }
+
+    let mut pulled_i16 = vec![0i16; SAMPLES_PER_PACKET];
+    let silence_i16 = vec![0i16; SAMPLES_PER_PACKET];
+    let mut mixed_i16 = vec![0i16; SAMPLES_PER_PACKET];
+    let mut steady_samples = Vec::with_capacity(stream.total_packets as usize * FRAMES_PER_PACKET);
+    let mut delivery_cursor = 0usize;
+    let mut seen_signal = false;
+    let mut warmup_skipped = 0usize;
+
+    for tick in 0..stream.total_packets {
+        let now_ms = stream.warmup_end_ms + tick * FRAME_MS;
+        while delivery_cursor < stream.scheduled.len()
+            && stream.scheduled[delivery_cursor].arrival_ms <= now_ms
+        {
+            let pkt = &stream.scheduled[delivery_cursor];
+            reorder.push_and_drain(
+                pkt.seq,
+                AudioCodec::Pcm16,
+                false,
+                &pkt.pcm,
+                now_ms,
+                |ordered| {
+                    deliver_ordered_to_live_pipeline(
+                        ordered,
+                        &mut decoder,
+                        &mut ring_in,
+                        now_ms,
+                        &mut plc_frames,
+                    );
+                },
+            );
+            delivery_cursor += 1;
+        }
+        reorder.flush_expired(now_ms, |ordered| {
+            deliver_ordered_to_live_pipeline(
+                ordered,
+                &mut decoder,
+                &mut ring_in,
+                now_ms,
+                &mut plc_frames,
+            );
+        });
+
+        ring_out.pull_frames(&mut pulled_i16, now_ms);
+        mixer.mix_into(&[(1, &pulled_i16), (2, &silence_i16)], &mut mixed_i16);
+
+        for frame in mixed_i16.as_chunks::<CHANNELS>().0 {
+            let sample = f64::from(frame[0]) / 32_768.0;
+            if !seen_signal {
+                if sample.abs() > 1e-4 {
+                    seen_signal = true;
+                } else {
+                    continue;
+                }
+            }
+            if warmup_skipped < STEADY_SKIP_SAMPLES {
+                warmup_skipped += 1;
+                continue;
+            }
+            steady_samples.push(sample);
+        }
+    }
+
+    let (glitch_count, max_sample_jump) = measure_glitches(&steady_samples);
+    let snr_db = compute_block_snr_db(&steady_samples);
+    let reorder_stats = reorder.stats();
+    let rt_stats = ring_ctrl.stats();
+
+    LivePipelineScenarioReport {
+        name: format_dsp_scenario_name(jitter_ms, loss_pct),
+        jitter_ms,
+        loss_pct,
+        packets_sent: stream.total_packets,
+        packets_dropped: stream.packets_dropped,
+        underruns: rt_stats.base.underruns,
+        overruns: rt_stats.base.overruns,
+        deadman_triggers: rt_stats.base.deadman_silenced,
+        out_of_order_dropped: reorder_stats
+            .late_dropped
+            .saturating_add(reorder_stats.duplicates_dropped)
+            .saturating_add(rt_stats.base.out_of_order_dropped),
+        reordered_recovered: reorder_stats.reordered_recovered,
+        gaps_declared: reorder_stats.gaps_declared,
+        plc_frames,
         glitch_count,
         max_sample_jump,
         snr_db,
@@ -700,7 +910,7 @@ fn print_human_report(report: &BenchReport) {
         report.duration_ms
     );
     println!();
-    println!("DSP Matrix (48 kHz stereo, 440 Hz sine, DriftCompensatingRing + AudioMixer):");
+    println!("Legacy DSP Matrix (48 kHz stereo, 440 Hz sine, DriftCompensatingRing + AudioMixer):");
     println!(
         "  {:<24} {:>7} {:>9} {:>8} {:>7} {:>8} {:>8} {:>9} {:>8}",
         "Scenario",
@@ -722,6 +932,38 @@ fn print_human_report(report: &BenchReport) {
             s.overruns,
             s.deadman_triggers,
             s.out_of_order_dropped,
+            s.glitch_count,
+            s.max_sample_jump,
+            s.snr_db,
+        );
+    }
+    println!();
+    println!("Live Pipeline Matrix (ReorderBuffer + PLC + Lock-Free PI ASRC):");
+    println!(
+        "  {:<24} {:>7} {:>9} {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8}",
+        "Scenario",
+        "PktDrop",
+        "Underruns",
+        "Overruns",
+        "Deadman",
+        "OOODrop",
+        "ReordRec",
+        "PLC",
+        "Glitches",
+        "MaxJump",
+        "SNR dB"
+    );
+    for s in &report.live_pipeline {
+        println!(
+            "  {:<24} {:>7} {:>9} {:>8} {:>7} {:>8} {:>8} {:>8} {:>8} {:>9.5} {:>8.2}",
+            s.name,
+            s.packets_dropped,
+            s.underruns,
+            s.overruns,
+            s.deadman_triggers,
+            s.out_of_order_dropped,
+            s.reordered_recovered,
+            s.plc_frames,
             s.glitch_count,
             s.max_sample_jump,
             s.snr_db,
@@ -789,10 +1031,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_pipeline_15ms_jitter_eliminates_ooo_and_glitches() {
+        let report = run_live_pipeline_scenario(15, 0.0, 1500);
+        assert_eq!(report.out_of_order_dropped, 0);
+        assert!(
+            report.reordered_recovered > 0,
+            "expected reorder buffer to recover out-of-order packets"
+        );
+        assert_eq!(report.underruns, 0);
+        assert_eq!(report.glitch_count, 0);
+        assert!(
+            report.snr_db > 45.0,
+            "expected live pipeline SNR > 45 dB under 15 ms jitter, got {:.2} dB",
+            report.snr_db
+        );
+    }
+
+    #[test]
+    fn live_pipeline_loss_plc_reduces_max_jump_vs_legacy() {
+        for (jitter_ms, loss_pct) in [(0, 1.0), (5, 1.0)] {
+            let legacy = run_dsp_scenario(jitter_ms, loss_pct, 1500);
+            let live = run_live_pipeline_scenario(jitter_ms, loss_pct, 1500);
+            assert!(
+                live.max_sample_jump < 0.12,
+                "expected live max_sample_jump < 0.12 for ({jitter_ms}ms, {loss_pct}%), got {}",
+                live.max_sample_jump
+            );
+            assert!(
+                live.max_sample_jump < legacy.max_sample_jump,
+                "expected live max_sample_jump ({}) < legacy ({}) for ({jitter_ms}ms, {loss_pct}%)",
+                live.max_sample_jump,
+                legacy.max_sample_jump
+            );
+        }
+    }
+
     #[tokio::test]
     async fn full_bench_suite_executes_cleanly() {
         let report = run_bench_suite(250).await.expect("bench suite succeeds");
         assert_eq!(report.dsp.len(), 6);
+        assert_eq!(report.live_pipeline.len(), 6);
         assert!(report.quic_loopback.handshake_ms > 0.0);
         assert!(report.quic_loopback.rtt_samples > 0);
         assert!(report.quic_loopback.datagrams_received > 0);
@@ -801,6 +1080,7 @@ mod tests {
         let encoded = serde_json::to_string(&report).expect("serialize bench report");
         let decoded: BenchReport = serde_json::from_str(&encoded).expect("deserialize report");
         assert_eq!(decoded.dsp.len(), 6);
+        assert_eq!(decoded.live_pipeline.len(), 6);
         assert_eq!(decoded.discovery.runs, 3);
         assert_eq!(
             decoded.quic_loopback.datagrams_sent,
