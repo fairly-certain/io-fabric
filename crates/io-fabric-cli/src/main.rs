@@ -98,6 +98,10 @@ struct LiveAudioArgs {
     /// Initial advertised output latency in milliseconds for the virtual headphone sink.
     #[arg(long, default_value_t = live::DEFAULT_REPORTED_LATENCY_MS)]
     reported_latency_ms: u32,
+    /// Optional signed calibration offset in ms added to reported output / lip-sync latency
+    /// (e.g. `120` for Bluetooth headsets whose OS HAL under-reports real air delay).
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    reported_latency_offset_ms: i32,
     /// Gain/ducking for incoming remote audio in tenths of a dB (0 = unity, -60 = -6 dB).
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     gain_tenths_db: i16,
@@ -144,6 +148,7 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             virtual_mic: a.virtual_mic,
             virtual_headphones: a.virtual_headphones,
             reported_latency_ms: a.reported_latency_ms,
+            reported_latency_offset_ms: a.reported_latency_offset_ms,
             live_reported_latency: None,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
             live_gain: None,
@@ -184,6 +189,15 @@ enum Command {
         /// Initial advertised output latency in milliseconds for accepted virtual headphone sinks.
         #[arg(long, default_value_t = live::DEFAULT_REPORTED_LATENCY_MS)]
         reported_latency_ms: u32,
+        /// Optional signed calibration offset in ms added to reported output / lip-sync latency
+        /// (e.g. `120` for Bluetooth headsets whose OS HAL under-reports real air delay).
+        #[arg(
+            long,
+            default_value_t = 0,
+            allow_hyphen_values = true,
+            env = "IO_FABRIC_REPORTED_LATENCY_OFFSET_MS"
+        )]
+        reported_latency_offset_ms: i32,
         /// Automatically capture system audio monitor for accepted inbound peers.
         #[arg(long)]
         capture_system_audio: bool,
@@ -376,6 +390,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             virtual_mic,
             virtual_headphones,
             reported_latency_ms,
+            reported_latency_offset_ms,
             capture_system_audio,
             unfocused_duck_tenths_db,
             ignore_call_clients,
@@ -388,6 +403,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 accept_virtual_mic: virtual_mic,
                 accept_virtual_headphones: virtual_headphones,
                 accept_reported_latency_ms: reported_latency_ms,
+                reported_latency_offset_ms,
                 accept_capture_system_audio: capture_system_audio,
                 unfocused_duck_tenths_db,
                 enable_call_watcher: true,
@@ -1233,16 +1249,20 @@ mod tests {
             "--virtual-headphones",
             "--reported-latency-ms",
             "180",
+            "--reported-latency-offset-ms",
+            "120",
         ])
         .expect("parse daemon virtual headphones");
         match vh_daemon.command {
             Command::Daemon {
                 virtual_headphones,
                 reported_latency_ms,
+                reported_latency_offset_ms,
                 ..
             } => {
                 assert!(virtual_headphones);
                 assert_eq!(reported_latency_ms, 180);
+                assert_eq!(reported_latency_offset_ms, 120);
             }
             other => panic!("expected Command::Daemon, got {other:?}"),
         }
@@ -1287,6 +1307,8 @@ mod tests {
             "--virtual-headphones",
             "--reported-latency-ms",
             "195",
+            "--reported-latency-offset-ms",
+            "-15",
         ])
         .expect("parse serve virtual headphones");
         match serve_cli.command {
@@ -1294,6 +1316,7 @@ mod tests {
                 let cfg: LivePatchConfig = audio.into();
                 assert!(cfg.virtual_headphones);
                 assert_eq!(cfg.reported_latency_ms, 195);
+                assert_eq!(cfg.reported_latency_offset_ms, -15);
             }
             other => panic!("expected Command::Serve, got {other:?}"),
         }

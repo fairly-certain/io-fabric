@@ -50,7 +50,7 @@ impl Default for AdaptiveJitterConfig {
     fn default() -> Self {
         Self {
             min_target_ms: 15,
-            max_target_ms: 35,
+            max_target_ms: 55,
             max_ms: 240,
             deadman_ms: PLAYBACK_DEADMAN_MS,
             max_rate_adjust: 0.003,

@@ -56,6 +56,7 @@ pub(crate) struct DaemonConfig {
     pub(crate) accept_virtual_mic: bool,
     pub(crate) accept_virtual_headphones: bool,
     pub(crate) accept_reported_latency_ms: u32,
+    pub(crate) reported_latency_offset_ms: i32,
     pub(crate) accept_capture_system_audio: bool,
     pub(crate) unfocused_duck_tenths_db: i16,
     pub(crate) enable_call_watcher: bool,
@@ -79,6 +80,7 @@ struct DaemonState {
     link_store: LinkStore,
     allowlist: Arc<RwLock<Vec<NodeFingerprint>>>,
     unfocused_duck_tenths_db: i16,
+    reported_latency_offset_ms: i32,
     ignore_call_clients: Vec<String>,
     call_pin_tracker: CallPinTracker,
     active_call_clients: Vec<String>,
@@ -265,6 +267,7 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         link_store,
         allowlist,
         unfocused_duck_tenths_db: cfg.unfocused_duck_tenths_db,
+        reported_latency_offset_ms: cfg.reported_latency_offset_ms,
         ignore_call_clients: cfg
             .ignore_call_clients
             .into_iter()
@@ -313,6 +316,7 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let accept_vmic = cfg.accept_virtual_mic;
     let accept_vheadphones = cfg.accept_virtual_headphones;
     let accept_reported_latency_ms = cfg.accept_reported_latency_ms;
+    let accept_reported_latency_offset_ms = cfg.reported_latency_offset_ms;
     let accept_sys_audio = cfg.accept_capture_system_audio;
     let accept_task = tokio::spawn(async move {
         loop {
@@ -328,6 +332,7 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                     accept_vmic,
                     accept_vheadphones,
                     accept_reported_latency_ms,
+                    accept_reported_latency_offset_ms,
                 )
                 .await;
             });
@@ -392,6 +397,7 @@ async fn handle_inbound_quic(
     virtual_mic: bool,
     virtual_headphones: bool,
     reported_latency_ms: u32,
+    reported_latency_offset_ms: i32,
 ) {
     let remote_fp = conn.peer_fingerprint().to_hex();
     let remote_addr = conn.remote_address().to_string();
@@ -462,6 +468,7 @@ async fn handle_inbound_quic(
         virtual_mic,
         virtual_headphones,
         reported_latency_ms,
+        reported_latency_offset_ms,
         live_reported_latency: None,
         remote_audio_gain_tenths_db: 0,
         live_gain: Some(live_gain.clone()),
@@ -673,6 +680,7 @@ fn spawn_supervised_outbound(
                         }
                     }
 
+                    let reported_latency_offset_ms = state.lock().await.reported_latency_offset_ms;
                     let live_cfg = LivePatchConfig {
                         pin: spec.pin.clone(),
                         capture_system_audio: spec.capture_system_audio,
@@ -684,6 +692,7 @@ fn spawn_supervised_outbound(
                         virtual_mic: spec.virtual_mic,
                         virtual_headphones: spec.virtual_headphones,
                         reported_latency_ms: spec.reported_latency_ms,
+                        reported_latency_offset_ms,
                         live_reported_latency: None,
                         remote_audio_gain_tenths_db: live_gain.get(),
                         live_gain: Some(live_gain.clone()),
@@ -1250,6 +1259,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_virtual_headphones: false,
             accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
+            reported_latency_offset_ms: 0,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1349,6 +1359,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_virtual_headphones: false,
             accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
+            reported_latency_offset_ms: 0,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1421,6 +1432,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_virtual_headphones: false,
             accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
+            reported_latency_offset_ms: 0,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1486,6 +1498,7 @@ mod tests {
             accept_virtual_mic: false,
             accept_virtual_headphones: false,
             accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
+            reported_latency_offset_ms: 0,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1793,6 +1806,7 @@ mod tests {
             link_store: LinkStore::in_dir(cfg_dir),
             allowlist: Arc::new(RwLock::new(Vec::new())),
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            reported_latency_offset_ms: 0,
             ignore_call_clients: Vec::new(),
             call_pin_tracker: CallPinTracker::with_default_hysteresis(),
             active_call_clients: Vec::new(),

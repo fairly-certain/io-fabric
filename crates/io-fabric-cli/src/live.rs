@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
-    AUDIO_DEADMAN_MS, AdaptiveJitterConfig, AdaptiveLinkConfig, AdaptiveLinkController, AudioCodec,
+    AdaptiveJitterConfig, AdaptiveLinkConfig, AdaptiveLinkController, AudioCodec,
     DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ, DtxConfig, DtxDecision, DtxGate,
     FecAudioReceiver, FecAudioSender, LinkProfile, LinkTelemetrySample, LockFreeAudioInput,
     LockFreeAudioOutput, OrderedPacket, PLAYBACK_DEADMAN_MS, ReorderBuffer, RingStats,
@@ -183,6 +183,9 @@ pub(crate) struct LivePatchConfig {
     pub(crate) virtual_headphones: bool,
     /// Initial advertised output latency in milliseconds for the virtual headphone sink.
     pub(crate) reported_latency_ms: u32,
+    /// Optional signed calibration offset (in ms) added to reported playback / virtual-headphone
+    /// lip-sync latency (for example `+120` for Bluetooth headsets that under-report air delay).
+    pub(crate) reported_latency_offset_ms: i32,
     /// Optional lock-free live latency handle refined by remote `LinkFeedback` telemetry.
     pub(crate) live_reported_latency: Option<LiveReportedLatency>,
     /// Optional gain/ducking in tenths of a dB for incoming remote audio (0 = unity, -60 = -6 dB).
@@ -444,18 +447,37 @@ pub(crate) const fn compute_total_remote_latency_ms(
     playback_ms.saturating_add(rtt_ms / 2)
 }
 
+/// Apply a signed latency calibration offset (in ms) to a non-negative base latency,
+/// clamping cleanly to `0..=u32::MAX`.
+pub(crate) fn apply_latency_offset_ms(base_ms: u32, offset_ms: i32) -> u32 {
+    let adjusted = i64::from(base_ms).saturating_add(i64::from(offset_ms));
+    adjusted.clamp(0, i64::from(u32::MAX)) as u32
+}
+
 /// Encode hardware output latency (ms) and ring-buffered queued frames into tenths of ms.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_output_latency_tenths_ms(
     hw_latency_ms: f64,
     queued_frames: usize,
     sample_rate_hz: u32,
+) -> u32 {
+    encode_output_latency_tenths_ms_with_offset(hw_latency_ms, queued_frames, sample_rate_hz, 0)
+}
+
+/// Encode hardware output latency (ms), ring-buffered queued frames, and an optional signed
+/// calibration offset (ms) into tenths of ms (clamped to `>= 0`).
+pub(crate) fn encode_output_latency_tenths_ms_with_offset(
+    hw_latency_ms: f64,
+    queued_frames: usize,
+    sample_rate_hz: u32,
+    offset_ms: i32,
 ) -> u32 {
     let queued_ms = if sample_rate_hz > 0 {
         (queued_frames as f64) * 1_000.0 / f64::from(sample_rate_hz)
     } else {
         0.0
     };
-    let total_ms = (hw_latency_ms.max(0.0) + queued_ms).max(0.0);
+    let total_ms = (hw_latency_ms.max(0.0) + queued_ms + f64::from(offset_ms)).max(0.0);
     if !total_ms.is_finite() {
         return 0;
     }
@@ -565,9 +587,9 @@ where
         1,
         AdaptiveJitterConfig {
             min_target_ms: 15,
-            max_target_ms: 30,
-            max_ms: 100,
-            deadman_ms: AUDIO_DEADMAN_MS,
+            max_target_ms: 50,
+            max_ms: 160,
+            deadman_ms: PLAYBACK_DEADMAN_MS,
             ..AdaptiveJitterConfig::default()
         },
     );
@@ -580,10 +602,13 @@ where
         .remote_latency_ms
         .clone()
         .unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
-    let live_reported_latency = cfg
-        .live_reported_latency
-        .clone()
-        .unwrap_or_else(|| LiveReportedLatency::new(cfg.reported_latency_ms));
+    let reported_latency_offset_ms = cfg.reported_latency_offset_ms;
+    let live_reported_latency = cfg.live_reported_latency.clone().unwrap_or_else(|| {
+        LiveReportedLatency::new(apply_latency_offset_ms(
+            cfg.reported_latency_ms,
+            reported_latency_offset_ms,
+        ))
+    });
 
     #[cfg(target_os = "macos")]
     let mac_playback = if cfg.play_remote_audio {
@@ -842,16 +867,18 @@ where
                     #[cfg(target_os = "macos")]
                     {
                         if let Some(pb) = &mac_pb_fb {
-                            encode_output_latency_tenths_ms(
+                            encode_output_latency_tenths_ms_with_offset(
                                 pb.hardware_output_latency_ms(),
                                 pb.stats().queued_frames,
                                 DEFAULT_SAMPLE_RATE_HZ,
+                                reported_latency_offset_ms,
                             )
                         } else if play_remote_audio {
-                            encode_output_latency_tenths_ms(
+                            encode_output_latency_tenths_ms_with_offset(
                                 0.0,
                                 stereo_ctrl_fb.ring_stats().queued_frames,
                                 DEFAULT_SAMPLE_RATE_HZ,
+                                reported_latency_offset_ms,
                             )
                         } else {
                             0
@@ -860,10 +887,11 @@ where
                     #[cfg(not(target_os = "macos"))]
                     {
                         if play_remote_audio {
-                            encode_output_latency_tenths_ms(
+                            encode_output_latency_tenths_ms_with_offset(
                                 0.0,
                                 stereo_ctrl_fb.ring_stats().queued_frames,
                                 DEFAULT_SAMPLE_RATE_HZ,
+                                reported_latency_offset_ms,
                             )
                         } else {
                             0
@@ -911,10 +939,15 @@ where
                         } else {
                             conn_ctrl.rtt().as_millis().min(u128::from(u32::MAX)) as u32
                         };
-                        let total_lat_ms = compute_total_remote_latency_ms(
+                        let raw_total_lat_ms = compute_total_remote_latency_ms(
                             output_latency_tenths_ms,
                             effective_rtt,
                         );
+                        let total_lat_ms = if raw_total_lat_ms > 0 {
+                            apply_latency_offset_ms(raw_total_lat_ms, reported_latency_offset_ms)
+                        } else {
+                            0
+                        };
                         remote_lat_ctrl.store(total_lat_ms, Ordering::Release);
                         if total_lat_ms > 0 {
                             apply_remote_output_latency(&live_latency_ctrl, total_lat_ms);
@@ -1609,6 +1642,17 @@ mod tests {
         assert_eq!(encode_output_latency_tenths_ms(10.0, 480, 0), 100);
         assert_eq!(encode_output_latency_tenths_ms(f64::NAN, 0, 48_000), 0);
         assert_eq!(encode_output_latency_tenths_ms(f64::INFINITY, 0, 48_000), 0);
+        assert_eq!(
+            encode_output_latency_tenths_ms_with_offset(209.0, 240, 48_000, 120),
+            3340
+        );
+        assert_eq!(
+            encode_output_latency_tenths_ms_with_offset(50.0, 0, 48_000, -100),
+            0
+        );
+        assert_eq!(apply_latency_offset_ms(215, 120), 335);
+        assert_eq!(apply_latency_offset_ms(215, -50), 165);
+        assert_eq!(apply_latency_offset_ms(50, -200), 0);
     }
 
     #[tokio::test]
@@ -1655,6 +1699,7 @@ mod tests {
             virtual_mic: false,
             virtual_headphones: false,
             reported_latency_ms: DEFAULT_REPORTED_LATENCY_MS,
+            reported_latency_offset_ms: 0,
             live_reported_latency: None,
             remote_audio_gain_tenths_db: 0,
             live_gain: None,
