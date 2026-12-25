@@ -43,8 +43,14 @@ discover:
 sim:
 	$(CARGO) run $(CARGO_FLAGS) --bin io-fabric -- sim
 
+ifeq ($(shell uname -s),Linux)
+ifeq ($(shell pkg-config --exists libpipewire-0.3 2>/dev/null && echo yes),yes)
+RELEASE_FEATURES ?= --features pipewire-native
+endif
+endif
+
 release:
-	$(DIST_CARGO_ENV) $(CARGO) build --release $(CARGO_FLAGS) --bin io-fabric
+	$(DIST_CARGO_ENV) $(CARGO) build --release $(CARGO_FLAGS) $(RELEASE_FEATURES) --bin io-fabric
 
 install: release
 	mkdir -p "$(HOME)/.local/bin"

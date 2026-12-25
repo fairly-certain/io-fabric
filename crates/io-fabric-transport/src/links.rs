@@ -130,6 +130,8 @@ mod tests {
             out_device: Some("FreeBuds".to_owned()),
             virtual_mic: true,
             gain_tenths_db: gain,
+            dtx: true,
+            codec: Some(io_fabric_protocol::AudioCodec::PcmS16Le),
         }
     }
 

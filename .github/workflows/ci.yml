@@ -16,9 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install mold on Linux
+      - name: Install mold and PipeWire dev headers on Linux
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mold
+        run: sudo apt-get update && sudo apt-get install -y mold pkg-config libpipewire-0.3-dev clang libclang-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -31,6 +31,10 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (Linux pipewire-native)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked -p io-fabric-audio -p io-fabric-cli --features pipewire-native --all-targets -- -D warnings
 
       - name: Test
         run: cargo test --locked --all-targets

@@ -14,13 +14,13 @@ use io_fabric_actuators::{discover_local_audio_endpoints, discover_local_bluetoo
 use io_fabric_arbiter::LeaseArbiter;
 use io_fabric_audio::AudioCodec as WireAudioCodec;
 use io_fabric_client::default_socket_path;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use io_fabric_protocol::{BluetoothDeviceInfo, EndpointDescriptor};
 use io_fabric_protocol::{
     AudioCodec, CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus,
     IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot, PeerLinkSpec,
     PeerLinkState,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use io_fabric_protocol::{BluetoothDeviceInfo, EndpointDescriptor};
 use io_fabric_transport::{
     ControlMessage, FileIdentityStore, LinkStore, NodeFingerprint, PeerPinPolicy, QuicPeer,
     TrustStore, default_config_dir,
@@ -1091,6 +1091,8 @@ mod tests {
             out_device: None,
             virtual_mic: true,
             gain_tenths_db: 0,
+            dtx: true,
+            codec: Some(AudioCodec::PcmS16Le),
         };
 
         tokio::task::spawn_blocking({
