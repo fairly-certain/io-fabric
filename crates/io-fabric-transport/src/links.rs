@@ -131,6 +131,8 @@ mod tests {
             play_remote_audio: true,
             out_device: Some("FreeBuds".to_owned()),
             virtual_mic: true,
+            virtual_headphones: false,
+            reported_latency_ms: 240,
             gain_tenths_db: gain,
             dtx: true,
             codec: Some(io_fabric_protocol::AudioCodec::PcmS16Le),
@@ -304,10 +306,14 @@ mod tests {
 
         let loaded = store.load().unwrap();
         assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].virtual_headphones);
+        assert_eq!(loaded[0].reported_latency_ms, 240);
         assert!(!loaded[0].fec);
         assert!(loaded[0].adaptive);
 
         let updated = PeerLinkSpec {
+            virtual_headphones: true,
+            reported_latency_ms: 190,
             fec: true,
             adaptive: false,
             ..loaded[0].clone()
@@ -316,6 +322,8 @@ mod tests {
 
         let reloaded = store.load().unwrap();
         assert_eq!(reloaded, vec![updated]);
+        assert!(reloaded[0].virtual_headphones);
+        assert_eq!(reloaded[0].reported_latency_ms, 190);
         assert!(reloaded[0].fec);
         assert!(!reloaded[0].adaptive);
     }

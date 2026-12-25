@@ -89,6 +89,12 @@ struct LiveAudioArgs {
     /// Expose incoming mic audio as a zero-root virtual microphone (`PipeWire` on Linux).
     #[arg(long)]
     virtual_mic: bool,
+    /// Expose a latency-compensated Linux `PipeWire` virtual headphone sink (`"IO Fabric Headphones"`).
+    #[arg(long)]
+    virtual_headphones: bool,
+    /// Initial advertised output latency in milliseconds for the virtual headphone sink.
+    #[arg(long, default_value_t = live::DEFAULT_REPORTED_LATENCY_MS)]
+    reported_latency_ms: u32,
     /// Gain/ducking for incoming remote audio in tenths of a dB (0 = unity, -60 = -6 dB).
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     gain_tenths_db: i16,
@@ -133,6 +139,9 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             play_remote_audio: a.play_remote_audio,
             out_device: a.out_device,
             virtual_mic: a.virtual_mic,
+            virtual_headphones: a.virtual_headphones,
+            reported_latency_ms: a.reported_latency_ms,
+            live_reported_latency: None,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
             live_gain: None,
             dtx: a.dtx,
@@ -165,6 +174,12 @@ enum Command {
         /// Automatically expose `"IO Fabric Microphone"` for accepted inbound peers.
         #[arg(long)]
         virtual_mic: bool,
+        /// Automatically expose `"IO Fabric Headphones"` virtual sink for accepted inbound peers.
+        #[arg(long)]
+        virtual_headphones: bool,
+        /// Initial advertised output latency in milliseconds for accepted virtual headphone sinks.
+        #[arg(long, default_value_t = live::DEFAULT_REPORTED_LATENCY_MS)]
+        reported_latency_ms: u32,
         /// Automatically capture system audio monitor for accepted inbound peers.
         #[arg(long)]
         capture_system_audio: bool,
@@ -325,6 +340,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             socket,
             allow_untrusted,
             virtual_mic,
+            virtual_headphones,
+            reported_latency_ms,
             capture_system_audio,
             unfocused_duck_tenths_db,
         } => {
@@ -334,6 +351,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 socket_path: socket,
                 allow_untrusted,
                 accept_virtual_mic: virtual_mic,
+                accept_virtual_headphones: virtual_headphones,
+                accept_reported_latency_ms: reported_latency_ms,
                 accept_capture_system_audio: capture_system_audio,
                 unfocused_duck_tenths_db,
                 enable_call_watcher: true,
@@ -610,6 +629,8 @@ fn build_connect_link_spec(
         play_remote_audio: audio.play_remote_audio || bidirectional,
         out_device: audio.out_device,
         virtual_mic: audio.virtual_mic || (bidirectional && os == OsKind::Linux),
+        virtual_headphones: audio.virtual_headphones,
+        reported_latency_ms: audio.reported_latency_ms,
         gain_tenths_db: audio.gain_tenths_db,
         dtx: audio.dtx,
         fec: audio.fec,
@@ -631,6 +652,9 @@ fn format_link_flags(link: &PeerLinkSpec) -> String {
     }
     if link.virtual_mic {
         flags.push("vmic");
+    }
+    if link.virtual_headphones {
+        flags.push("vheadphones");
     }
     if flags.is_empty() {
         "none".to_owned()
@@ -1115,6 +1139,93 @@ mod tests {
                 assert!(!spec.adaptive);
             }
             other => panic!("expected Command::Connect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_virtual_headphones_and_reported_latency_ms() {
+        let default_daemon = Cli::try_parse_from(["io-fabric", "daemon"]).expect("parse daemon");
+        match default_daemon.command {
+            Command::Daemon {
+                virtual_headphones,
+                reported_latency_ms,
+                ..
+            } => {
+                assert!(!virtual_headphones);
+                assert_eq!(reported_latency_ms, 240);
+            }
+            other => panic!("expected Command::Daemon, got {other:?}"),
+        }
+
+        let vh_daemon = Cli::try_parse_from([
+            "io-fabric",
+            "daemon",
+            "--virtual-headphones",
+            "--reported-latency-ms",
+            "180",
+        ])
+        .expect("parse daemon virtual headphones");
+        match vh_daemon.command {
+            Command::Daemon {
+                virtual_headphones,
+                reported_latency_ms,
+                ..
+            } => {
+                assert!(virtual_headphones);
+                assert_eq!(reported_latency_ms, 180);
+            }
+            other => panic!("expected Command::Daemon, got {other:?}"),
+        }
+
+        let connect_cli = Cli::try_parse_from([
+            "io-fabric",
+            "connect",
+            "--peer",
+            "mac",
+            "--addr",
+            "10.0.0.2:45454",
+            "--virtual-headphones",
+            "--reported-latency-ms",
+            "215",
+        ])
+        .expect("parse connect virtual headphones");
+        match connect_cli.command {
+            Command::Connect {
+                peer,
+                addr,
+                bidirectional,
+                audio,
+                ..
+            } => {
+                let spec = build_connect_link_spec(
+                    PeerId::new(peer).expect("peer id"),
+                    addr,
+                    audio,
+                    bidirectional,
+                    OsKind::Linux,
+                );
+                assert!(spec.virtual_headphones);
+                assert_eq!(spec.reported_latency_ms, 215);
+                assert_eq!(format_link_flags(&spec), "vheadphones");
+            }
+            other => panic!("expected Command::Connect, got {other:?}"),
+        }
+
+        let serve_cli = Cli::try_parse_from([
+            "io-fabric",
+            "serve",
+            "--virtual-headphones",
+            "--reported-latency-ms",
+            "195",
+        ])
+        .expect("parse serve virtual headphones");
+        match serve_cli.command {
+            Command::Serve { audio, .. } => {
+                let cfg: LivePatchConfig = audio.into();
+                assert!(cfg.virtual_headphones);
+                assert_eq!(cfg.reported_latency_ms, 195);
+            }
+            other => panic!("expected Command::Serve, got {other:?}"),
         }
     }
 

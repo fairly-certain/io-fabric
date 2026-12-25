@@ -54,6 +54,8 @@ pub(crate) struct DaemonConfig {
     pub(crate) socket_path: Option<PathBuf>,
     pub(crate) allow_untrusted: bool,
     pub(crate) accept_virtual_mic: bool,
+    pub(crate) accept_virtual_headphones: bool,
+    pub(crate) accept_reported_latency_ms: u32,
     pub(crate) accept_capture_system_audio: bool,
     pub(crate) unfocused_duck_tenths_db: i16,
     pub(crate) enable_call_watcher: bool,
@@ -300,6 +302,8 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let accept_quic = Arc::clone(&quic);
     let accept_state = Arc::clone(&state);
     let accept_vmic = cfg.accept_virtual_mic;
+    let accept_vheadphones = cfg.accept_virtual_headphones;
+    let accept_reported_latency_ms = cfg.accept_reported_latency_ms;
     let accept_sys_audio = cfg.accept_capture_system_audio;
     let accept_task = tokio::spawn(async move {
         loop {
@@ -308,7 +312,15 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             };
             let st = Arc::clone(&accept_state);
             tokio::spawn(async move {
-                handle_inbound_quic(conn, st, accept_sys_audio, accept_vmic).await;
+                handle_inbound_quic(
+                    conn,
+                    st,
+                    accept_sys_audio,
+                    accept_vmic,
+                    accept_vheadphones,
+                    accept_reported_latency_ms,
+                )
+                .await;
             });
         }
     });
@@ -369,6 +381,8 @@ async fn handle_inbound_quic(
     state: Arc<Mutex<DaemonState>>,
     capture_system_audio: bool,
     virtual_mic: bool,
+    virtual_headphones: bool,
+    reported_latency_ms: u32,
 ) {
     let remote_fp = conn.peer_fingerprint().to_hex();
     let remote_addr = conn.remote_address().to_string();
@@ -436,6 +450,9 @@ async fn handle_inbound_quic(
         play_remote_audio: false,
         out_device: None,
         virtual_mic,
+        virtual_headphones,
+        reported_latency_ms,
+        live_reported_latency: None,
         remote_audio_gain_tenths_db: 0,
         live_gain: Some(live_gain.clone()),
         dtx: true,
@@ -652,6 +669,9 @@ fn spawn_supervised_outbound(
                         play_remote_audio: spec.play_remote_audio,
                         out_device: spec.out_device.clone(),
                         virtual_mic: spec.virtual_mic,
+                        virtual_headphones: spec.virtual_headphones,
+                        reported_latency_ms: spec.reported_latency_ms,
+                        live_reported_latency: None,
                         remote_audio_gain_tenths_db: live_gain.get(),
                         live_gain: Some(live_gain.clone()),
                         dtx: spec.dtx,
@@ -1212,6 +1232,8 @@ mod tests {
             socket_path: Some(sock_path.clone()),
             allow_untrusted: false,
             accept_virtual_mic: false,
+            accept_virtual_headphones: false,
+            accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1308,6 +1330,8 @@ mod tests {
             socket_path: Some(sock_path.clone()),
             allow_untrusted: false,
             accept_virtual_mic: false,
+            accept_virtual_headphones: false,
+            accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1328,6 +1352,8 @@ mod tests {
             play_remote_audio: true,
             out_device: None,
             virtual_mic: true,
+            virtual_headphones: false,
+            reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
             gain_tenths_db: 0,
             dtx: true,
             fec: false,
@@ -1375,6 +1401,8 @@ mod tests {
             socket_path: Some(sock_path.clone()),
             allow_untrusted: false,
             accept_virtual_mic: false,
+            accept_virtual_headphones: false,
+            accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
@@ -1420,6 +1448,8 @@ mod tests {
             play_remote_audio: false,
             out_device: None,
             virtual_mic: false,
+            virtual_headphones: false,
+            reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
             gain_tenths_db,
             dtx: true,
             fec: false,
@@ -1435,6 +1465,8 @@ mod tests {
             socket_path: Some(sock_path),
             allow_untrusted: true,
             accept_virtual_mic: false,
+            accept_virtual_headphones: false,
+            accept_reported_latency_ms: crate::live::DEFAULT_REPORTED_LATENCY_MS,
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
