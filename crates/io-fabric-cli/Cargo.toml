@@ -10,6 +10,10 @@ publish.workspace = true
 name = "io-fabric"
 path = "src/main.rs"
 
+[features]
+default = []
+pipewire-native = ["io-fabric-audio/pipewire-native"]
+
 [dependencies]
 bytes.workspace = true
 clap.workspace = true
