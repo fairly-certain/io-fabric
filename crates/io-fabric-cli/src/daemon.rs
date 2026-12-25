@@ -14,8 +14,8 @@ use io_fabric_protocol::{
     MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot, PeerLinkSpec, PeerLinkState,
 };
 use io_fabric_transport::{
-    ControlMessage, FileIdentityStore, NodeFingerprint, PeerPinPolicy, QuicPeer, TrustStore,
-    default_config_dir,
+    ControlMessage, FileIdentityStore, LinkStore, NodeFingerprint, PeerPinPolicy, QuicPeer,
+    TrustStore, default_config_dir,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -55,6 +55,7 @@ struct DaemonState {
     local_manifest: CapabilityManifest,
     arbiter: LeaseArbiter,
     trust_store: TrustStore,
+    link_store: LinkStore,
     allowlist: Arc<RwLock<Vec<NodeFingerprint>>>,
     peers: BTreeMap<PeerId, ManagedPeer>,
     quic: Arc<QuicPeer>,
@@ -124,6 +125,12 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let initial_fps = trust_store.fingerprints().map_err(|e| e.to_string())?;
     let allowlist = Arc::new(RwLock::new(initial_fps));
 
+    let link_store = LinkStore::in_dir(&config_dir);
+    let saved_links = link_store
+        .load()
+        .map_err(|e| format!("failed to load persisted links: {e}"))?;
+    let restored_count = saved_links.len();
+
     let pin_policy = if cfg.allow_untrusted {
         PeerPinPolicy::AnyMlDsa65Rpk
     } else {
@@ -159,17 +166,26 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         local_manifest,
         arbiter,
         trust_store,
+        link_store,
         allowlist,
         peers: BTreeMap::new(),
         quic: Arc::clone(&quic),
         shutdown: Arc::clone(&shutdown),
     }));
 
+    {
+        let mut guard = state.lock().await;
+        for spec in saved_links {
+            install_supervised_peer_locked(&mut guard, &state, spec);
+        }
+    }
+
     println!("io-fabric daemon listening:");
     println!("  QUIC:        {listen_addr}");
     println!("  Socket:      {}", socket_path.display());
     println!("  Fingerprint: {local_fp}");
     println!("  Config dir:  {}", config_dir.display());
+    println!("  Restored:    {restored_count} link(s)");
 
     // 1. Hot-plug local device watcher (every 5 s).
     let watch_state = Arc::clone(&state);
@@ -327,6 +343,47 @@ async fn handle_inbound_quic(
     });
 
     let mut guard = state.lock().await;
+    if let Some(old) = guard.peers.insert(
+        peer_id,
+        ManagedPeer {
+            snapshot,
+            cancel,
+            task,
+        },
+    ) {
+        old.cancel.store(true, Ordering::Release);
+        old.task.abort();
+    }
+}
+
+fn install_supervised_peer_locked(
+    guard: &mut DaemonState,
+    state: &Arc<Mutex<DaemonState>>,
+    spec: PeerLinkSpec,
+) {
+    let peer_id = spec.peer_id.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let snapshot = PeerLinkSnapshot {
+        peer_id: peer_id.clone(),
+        remote_addr: spec.addr.clone(),
+        fingerprint: spec.pin.clone(),
+        state: PeerLinkState::Connecting,
+        rtt_ms: None,
+        tx_packets: 0,
+        rx_packets: 0,
+        audio_queued_frames: 0,
+        audio_underruns: 0,
+        audio_overruns: 0,
+        audio_deadman: 0,
+        mic_queued_frames: 0,
+        mic_underruns: 0,
+        mic_deadman: 0,
+        gain_tenths_db: spec.gain_tenths_db,
+        remote_manifest: None,
+    };
+
+    let quic = Arc::clone(&guard.quic);
+    let task = spawn_supervised_outbound(spec, Arc::clone(state), quic, Arc::clone(&cancel));
     if let Some(old) = guard.peers.insert(
         peer_id,
         ManagedPeer {
@@ -536,57 +593,50 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -
         }
         DaemonRequest::ConnectPeer { spec } => {
             let peer_id = spec.peer_id.clone();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let snapshot = PeerLinkSnapshot {
-                peer_id: peer_id.clone(),
-                remote_addr: spec.addr.clone(),
-                fingerprint: spec.pin.clone(),
-                state: PeerLinkState::Connecting,
-                rtt_ms: None,
-                tx_packets: 0,
-                rx_packets: 0,
-                audio_queued_frames: 0,
-                audio_underruns: 0,
-                audio_overruns: 0,
-                audio_deadman: 0,
-                mic_queued_frames: 0,
-                mic_underruns: 0,
-                mic_deadman: 0,
-                gain_tenths_db: spec.gain_tenths_db,
-                remote_manifest: None,
-            };
-
-            let quic = Arc::clone(&state.lock().await.quic);
-            let task =
-                spawn_supervised_outbound(spec, Arc::clone(state), quic, Arc::clone(&cancel));
             let mut guard = state.lock().await;
-            if let Some(old) = guard.peers.insert(
-                peer_id.clone(),
-                ManagedPeer {
-                    snapshot,
-                    cancel,
-                    task,
-                },
-            ) {
-                old.cancel.store(true, Ordering::Release);
-                old.task.abort();
-            }
+            let persisted = match guard.link_store.upsert(spec.clone()) {
+                Ok(links) => links
+                    .into_iter()
+                    .find(|l| l.peer_id == peer_id)
+                    .unwrap_or(spec),
+                Err(e) => {
+                    return DaemonResponse::Error {
+                        code: "LINK_STORE_ERROR".to_owned(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            install_supervised_peer_locked(&mut guard, state, persisted);
             DaemonResponse::Ack {
                 message: format!("supervising peer {peer_id}"),
             }
         }
         DaemonRequest::DisconnectPeer { peer_id } => {
             let mut guard = state.lock().await;
-            if let Some(old) = guard.peers.remove(&peer_id) {
+            let was_active = if let Some(old) = guard.peers.remove(&peer_id) {
                 old.cancel.store(true, Ordering::Release);
                 old.task.abort();
+                true
+            } else {
+                false
+            };
+            let was_persisted = match guard.link_store.remove(&peer_id) {
+                Ok(removed) => removed,
+                Err(e) => {
+                    return DaemonResponse::Error {
+                        code: "LINK_STORE_ERROR".to_owned(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            if was_active || was_persisted {
                 DaemonResponse::Ack {
                     message: format!("disconnected {peer_id}"),
                 }
             } else {
                 DaemonResponse::Error {
                     code: "UNKNOWN_PEER".to_owned(),
-                    message: format!("peer {peer_id} is not active"),
+                    message: format!("peer {peer_id} is not active or persisted"),
                 }
             }
         }
@@ -641,15 +691,29 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -
             gain_tenths_db,
         } => {
             let mut guard = state.lock().await;
-            if let Some(entry) = guard.peers.get_mut(&peer_id) {
+            let is_persisted = match guard.link_store.update_gain(&peer_id, gain_tenths_db) {
+                Ok(updated) => updated,
+                Err(e) => {
+                    return DaemonResponse::Error {
+                        code: "LINK_STORE_ERROR".to_owned(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let is_active = if let Some(entry) = guard.peers.get_mut(&peer_id) {
                 entry.snapshot.gain_tenths_db = gain_tenths_db;
+                true
+            } else {
+                false
+            };
+            if is_active || is_persisted {
                 DaemonResponse::Ack {
                     message: format!("gain for {peer_id} set to {gain_tenths_db} tenths dB"),
                 }
             } else {
                 DaemonResponse::Error {
                     code: "UNKNOWN_PEER".to_owned(),
-                    message: format!("peer {peer_id} is not active"),
+                    message: format!("peer {peer_id} is not active or persisted"),
                 }
             }
         }
@@ -836,6 +900,119 @@ mod tests {
         .unwrap();
 
         server.await.unwrap().unwrap();
+        assert!(!sock_path.exists());
+    }
+
+    async fn wait_for_socket(sock_path: &Path) {
+        for _ in 0..40 {
+            if sock_path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("timed out waiting for socket {}", sock_path.display());
+    }
+
+    #[tokio::test]
+    async fn daemon_persists_restores_updates_gain_and_disconnects_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        let sock_path = tmp.path().join("run").join("io-fabric.sock");
+        let mac_id = PeerId::new("mac").unwrap();
+
+        let probe_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = probe_sock.local_addr().unwrap().to_string();
+        drop(probe_sock);
+
+        // Daemon 1: connect peer, verify links.json (0600), update gain, shutdown.
+        let cfg1 = DaemonConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            config_dir: Some(cfg_dir.clone()),
+            socket_path: Some(sock_path.clone()),
+            allow_untrusted: false,
+            accept_virtual_mic: false,
+            accept_capture_system_audio: false,
+        };
+        let server1 = tokio::spawn(async move { run_daemon(cfg1).await });
+        wait_for_socket(&sock_path).await;
+
+        let client = UnixFabricClient::new(sock_path.clone());
+        let link_store = LinkStore::in_dir(&cfg_dir);
+        let spec = PeerLinkSpec {
+            peer_id: mac_id.clone(),
+            addr: dead_addr,
+            pin: None,
+            capture_system_audio: true,
+            system_audio_target: None,
+            send_mic: true,
+            mic_device: Some("MacBook Pro Microphone".to_owned()),
+            play_remote_audio: true,
+            out_device: None,
+            virtual_mic: true,
+            gain_tenths_db: 0,
+        };
+
+        tokio::task::spawn_blocking({
+            let c = client.clone();
+            let pid = mac_id.clone();
+            move || {
+                c.connect_peer(spec).unwrap();
+                let persisted = LinkStore::in_dir(&cfg_dir).load().unwrap();
+                assert_eq!(persisted.len(), 1);
+                assert_eq!(persisted[0].peer_id, pid);
+                assert_eq!(persisted[0].gain_tenths_db, 0);
+
+                #[cfg(unix)]
+                {
+                    let mode = fs::symlink_metadata(cfg_dir.join("links.json"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o600);
+                }
+
+                c.set_track_gain(pid, -60).unwrap();
+                let updated = LinkStore::in_dir(&cfg_dir).load().unwrap();
+                assert_eq!(updated.len(), 1);
+                assert_eq!(updated[0].gain_tenths_db, -60);
+                c.call(&DaemonRequest::Shutdown).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        server1.await.unwrap().unwrap();
+        assert!(!sock_path.exists());
+
+        // Daemon 2: auto-restores persisted link with gain -60, then disconnects cleanly.
+        let cfg2 = DaemonConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            config_dir: Some(link_store.path().parent().unwrap().to_path_buf()),
+            socket_path: Some(sock_path.clone()),
+            allow_untrusted: false,
+            accept_virtual_mic: false,
+            accept_capture_system_audio: false,
+        };
+        let server2 = tokio::spawn(async move { run_daemon(cfg2).await });
+        wait_for_socket(&sock_path).await;
+
+        tokio::task::spawn_blocking(move || {
+            let st = client.status().unwrap();
+            assert_eq!(st.peers.len(), 1);
+            assert_eq!(st.peers[0].peer_id, mac_id);
+            assert_eq!(st.peers[0].gain_tenths_db, -60);
+
+            client.disconnect_peer(mac_id).unwrap();
+            let after = client.status().unwrap();
+            assert_eq!(after.peers, Vec::new());
+            assert_eq!(link_store.load().unwrap(), Vec::new());
+            client.call(&DaemonRequest::Shutdown).unwrap();
+        })
+        .await
+        .unwrap();
+
+        server2.await.unwrap().unwrap();
         assert!(!sock_path.exists());
     }
 }

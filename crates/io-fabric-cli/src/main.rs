@@ -17,6 +17,7 @@ use io_fabric_protocol::{
     MediaPrivacyMode, MicSignalReport, OsKind, PeerId, PeerLinkSpec, RoutingPolicy, SpatialEdge,
     TrustedPeerRecord,
 };
+use io_fabric_transport::LinkStore;
 use live::{LivePatchConfig, run_patch, run_serve};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -139,6 +140,15 @@ enum Command {
         socket: Option<PathBuf>,
         #[command(flatten)]
         audio: LiveAudioArgs,
+    },
+    /// List persisted auto-restore peer links from `links.json`.
+    Links {
+        /// Optional override for `~/.config/io-fabric`.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// Emit persisted links as a pretty JSON array.
+        #[arg(long)]
+        json: bool,
     },
     /// Discover live audio sinks, microphones, and Bluetooth devices on this host.
     Discover {
@@ -294,6 +304,56 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("{msg}");
             Ok(())
         }
+        Command::Links { config_dir, json } => {
+            let store = match config_dir {
+                Some(dir) => LinkStore::in_dir(&dir),
+                None => LinkStore::default_user().map_err(|e| e.to_string())?,
+            };
+            let links = store.load().map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&links).map_err(|e| e.to_string())?
+                );
+            } else if links.is_empty() {
+                println!(
+                    "No persisted auto-restore peer links in {}.",
+                    store.path().display()
+                );
+                println!(
+                    "Use `io-fabric connect --peer <id> --addr <ip:port> ...` while the daemon is running to add one."
+                );
+            } else {
+                println!(
+                    "Persisted auto-restore links ({}) from {}:",
+                    links.len(),
+                    store.path().display()
+                );
+                for link in &links {
+                    let flags = format_link_flags(link);
+                    let gain = format_gain_db(link.gain_tenths_db);
+                    print!(
+                        "  - {} ({}) [{}] gain={gain}",
+                        link.peer_id, link.addr, flags
+                    );
+                    if let Some(pin) = &link.pin {
+                        let prefix: String = pin.chars().take(12).collect();
+                        print!(" pin={prefix}...");
+                    }
+                    if let Some(target) = &link.system_audio_target {
+                        print!(" sys-target={target:?}");
+                    }
+                    if let Some(mic) = &link.mic_device {
+                        print!(" mic-dev={mic:?}");
+                    }
+                    if let Some(out) = &link.out_device {
+                        print!(" out-dev={out:?}");
+                    }
+                    println!();
+                }
+            }
+            Ok(())
+        }
         Command::Discover { peer, json } => {
             let manifest = discover_local_manifest(peer.as_deref()).map_err(|e| e.to_string())?;
             if json {
@@ -356,6 +416,33 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn format_link_flags(link: &PeerLinkSpec) -> String {
+    let mut flags = Vec::new();
+    if link.capture_system_audio {
+        flags.push("sys-audio");
+    }
+    if link.send_mic {
+        flags.push("mic");
+    }
+    if link.play_remote_audio {
+        flags.push("play");
+    }
+    if link.virtual_mic {
+        flags.push("vmic");
+    }
+    if flags.is_empty() {
+        "none".to_owned()
+    } else {
+        flags.join(",")
+    }
+}
+
+fn format_gain_db(gain_tenths_db: i16) -> String {
+    let sign = if gain_tenths_db < 0 { "-" } else { "" };
+    let abs = gain_tenths_db.unsigned_abs();
+    format!("{sign}{}.{} dB", abs / 10, abs % 10)
 }
 
 fn resolve_client(socket: Option<PathBuf>) -> Result<UnixFabricClient, String> {
