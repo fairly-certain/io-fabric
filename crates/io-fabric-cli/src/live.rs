@@ -4,8 +4,9 @@ use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
     AUDIO_DEADMAN_MS, AdaptiveJitterConfig, AudioCodec, AudioStreamDecoder, DEFAULT_FRAME_SAMPLES,
-    DEFAULT_SAMPLE_RATE_HZ, DtxConfig, DtxDecision, DtxGate, ImaAdpcmEncoder, LockFreeAudioOutput,
-    PLAYBACK_DEADMAN_MS, RingStats, ToneGenerator, lock_free_audio_pair,
+    DEFAULT_SAMPLE_RATE_HZ, DtxConfig, DtxDecision, DtxGate, ImaAdpcmEncoder, LockFreeAudioInput,
+    LockFreeAudioOutput, OrderedPacket, PLAYBACK_DEADMAN_MS, ReorderBuffer, RingStats,
+    ToneGenerator, lock_free_audio_pair,
 };
 use io_fabric_transport::{
     AUDIO_FLAG_DTX_SILENCE, AudioFrame, ControlMessage, FabricConnection, NodeFingerprint,
@@ -334,76 +335,93 @@ where
         #[cfg(target_os = "macos")]
         let mac_pb = mac_playback.clone();
         tasks.push(tokio::spawn(async move {
+            let mut stereo_reorder = ReorderBuffer::default();
+            // Keep mic reorder hold well under the 40 ms privacy deadman (AUDIO_DEADMAN_MS).
+            let mut mic_reorder = ReorderBuffer::new(15);
             let mut stereo_dec =
                 AudioStreamDecoder::new(DEFAULT_SAMPLE_RATE_HZ, 2, DEFAULT_FRAME_SAMPLES);
             let mut mic_dec =
                 AudioStreamDecoder::new(DEFAULT_SAMPLE_RATE_HZ, 1, DEFAULT_FRAME_SAMPLES);
+            let mut flush_tick = tokio::time::interval(Duration::from_millis(5));
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             while running_rx.load(Ordering::Acquire) {
-                if let Ok(frame) = conn_rx.recv_audio_frame().await {
-                    rx_count.fetch_add(1, Ordering::Relaxed);
-                    let now_ms = start.elapsed().as_millis() as u64;
-                    let codec = match frame.codec {
-                        WireCodec::PcmS16Le => AudioCodec::Pcm16,
-                        WireCodec::ImaAdpcm => AudioCodec::ImaAdpcm,
-                        WireCodec::Opus => continue,
-                    };
-                    if frame.track_id == TRACK_SYSTEM_AUDIO {
-                        let Ok(decoded) = stereo_dec.decode_frame(
-                            frame.seq,
-                            codec,
-                            frame.is_dtx_silence(),
-                            &frame.payload,
-                        ) else {
-                            continue;
+                tokio::select! {
+                    res = conn_rx.recv_audio_frame() => {
+                        let Ok(frame) = res else {
+                            running_rx.store(false, Ordering::Release);
+                            break;
                         };
-                        if decoded.out_of_order {
-                            continue;
-                        }
-                        #[cfg(target_os = "macos")]
-                        if let Some(pb) = &mac_pb {
-                            for concealed in &decoded.concealed_frames {
-                                pb.push_s16le_samples(concealed, now_ms);
-                            }
-                            if decoded.is_dtx_silence {
-                                pb.push_dtx_keepalive(frame.seq, now_ms);
-                            } else if let Some(samples) = &decoded.audio {
-                                pb.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
-                            }
-                            continue;
-                        }
-                        for concealed in &decoded.concealed_frames {
-                            stereo_in.push_s16le_samples(concealed, now_ms);
-                        }
-                        if decoded.is_dtx_silence {
-                            stereo_in.push_dtx_keepalive(frame.seq, now_ms);
-                        } else if let Some(samples) = &decoded.audio {
-                            stereo_in.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
-                        }
-                    } else if frame.track_id == TRACK_MIC_UPLINK {
-                        let Ok(decoded) = mic_dec.decode_frame(
-                            frame.seq,
-                            codec,
-                            frame.is_dtx_silence(),
-                            &frame.payload,
-                        ) else {
-                            continue;
+                        rx_count.fetch_add(1, Ordering::Relaxed);
+                        let now_ms = start.elapsed().as_millis() as u64;
+                        let codec = match frame.codec {
+                            WireCodec::PcmS16Le => AudioCodec::Pcm16,
+                            WireCodec::ImaAdpcm => AudioCodec::ImaAdpcm,
+                            WireCodec::Opus => continue,
                         };
-                        if decoded.out_of_order {
-                            continue;
-                        }
-                        for concealed in &decoded.concealed_frames {
-                            mic_in.push_s16le_samples(concealed, now_ms);
-                        }
-                        if decoded.is_dtx_silence {
-                            mic_in.push_dtx_keepalive(frame.seq, now_ms);
-                        } else if let Some(samples) = &decoded.audio {
-                            mic_in.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
+                        if frame.track_id == TRACK_SYSTEM_AUDIO {
+                            stereo_reorder.push_and_drain(
+                                frame.seq,
+                                codec,
+                                frame.is_dtx_silence(),
+                                &frame.payload,
+                                now_ms,
+                                |pkt| {
+                                    #[cfg(target_os = "macos")]
+                                    if let Some(pb) = &mac_pb {
+                                        deliver_ordered_to_mac_playback(
+                                            pkt,
+                                            &mut stereo_dec,
+                                            pb,
+                                            now_ms,
+                                        );
+                                        return;
+                                    }
+                                    deliver_ordered_to_ring(
+                                        pkt,
+                                        &mut stereo_dec,
+                                        &mut stereo_in,
+                                        now_ms,
+                                    );
+                                },
+                            );
+                        } else if frame.track_id == TRACK_MIC_UPLINK {
+                            mic_reorder.push_and_drain(
+                                frame.seq,
+                                codec,
+                                frame.is_dtx_silence(),
+                                &frame.payload,
+                                now_ms,
+                                |pkt| {
+                                    deliver_ordered_to_ring(
+                                        pkt,
+                                        &mut mic_dec,
+                                        &mut mic_in,
+                                        now_ms,
+                                    );
+                                },
+                            );
                         }
                     }
-                } else {
-                    running_rx.store(false, Ordering::Release);
-                    break;
+                    _ = flush_tick.tick(), if stereo_reorder.buffered_count() > 0 || mic_reorder.buffered_count() > 0 => {
+                        let now_ms = start.elapsed().as_millis() as u64;
+                        stereo_reorder.flush_expired(now_ms, |pkt| {
+                            #[cfg(target_os = "macos")]
+                            if let Some(pb) = &mac_pb {
+                                deliver_ordered_to_mac_playback(
+                                    pkt,
+                                    &mut stereo_dec,
+                                    pb,
+                                    now_ms,
+                                );
+                                return;
+                            }
+                            deliver_ordered_to_ring(pkt, &mut stereo_dec, &mut stereo_in, now_ms);
+                        });
+                        mic_reorder.flush_expired(now_ms, |pkt| {
+                            deliver_ordered_to_ring(pkt, &mut mic_dec, &mut mic_in, now_ms);
+                        });
+                    }
                 }
             }
         }));
@@ -499,6 +517,51 @@ where
         handle.abort();
     }
     Ok(())
+}
+
+fn deliver_ordered_to_ring(
+    pkt: OrderedPacket<'_>,
+    dec: &mut AudioStreamDecoder,
+    ring_in: &mut LockFreeAudioInput,
+    now_ms: u64,
+) {
+    let Ok(decoded) = dec.decode_frame(pkt.seq, pkt.codec, pkt.is_dtx_silence, pkt.payload) else {
+        return;
+    };
+    if decoded.out_of_order {
+        return;
+    }
+    for concealed in &decoded.concealed_frames {
+        ring_in.push_s16le_samples(concealed, now_ms);
+    }
+    if decoded.is_dtx_silence {
+        ring_in.push_dtx_keepalive(pkt.seq, now_ms);
+    } else if let Some(samples) = &decoded.audio {
+        ring_in.push_sequenced_s16le_samples(pkt.seq, samples, now_ms);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn deliver_ordered_to_mac_playback(
+    pkt: OrderedPacket<'_>,
+    dec: &mut AudioStreamDecoder,
+    pb: &io_fabric_audio::macos::MacAudioPlayback,
+    now_ms: u64,
+) {
+    let Ok(decoded) = dec.decode_frame(pkt.seq, pkt.codec, pkt.is_dtx_silence, pkt.payload) else {
+        return;
+    };
+    if decoded.out_of_order {
+        return;
+    }
+    for concealed in &decoded.concealed_frames {
+        pb.push_s16le_samples(concealed, now_ms);
+    }
+    if decoded.is_dtx_silence {
+        pb.push_dtx_keepalive(pkt.seq, now_ms);
+    } else if let Some(samples) = &decoded.audio {
+        pb.push_sequenced_s16le_samples(pkt.seq, samples, now_ms);
+    }
 }
 
 #[cfg(target_os = "linux")]
