@@ -51,7 +51,7 @@ impl Default for AdaptiveJitterConfig {
         Self {
             min_target_ms: 15,
             max_target_ms: 35,
-            max_ms: 140,
+            max_ms: 240,
             deadman_ms: PLAYBACK_DEADMAN_MS,
             max_rate_adjust: 0.003,
             kp: 0.0018,
@@ -84,6 +84,7 @@ struct AudioRtShared {
     deadman_silenced: AtomicU64,
     revoked: AtomicBool,
     dtx_silent: AtomicBool,
+    dtx_wake_epoch: AtomicU64,
     jitter_us_ema: AtomicU32,
     rate_ppm_offset: AtomicI32,
     last_push_ms: AtomicU64,
@@ -100,6 +101,7 @@ impl AudioRtShared {
             deadman_silenced: AtomicU64::new(0),
             revoked: AtomicBool::new(false),
             dtx_silent: AtomicBool::new(false),
+            dtx_wake_epoch: AtomicU64::new(0),
             jitter_us_ema: AtomicU32::new(0),
             rate_ppm_offset: AtomicI32::new(0),
             last_push_ms: AtomicU64::new(NO_PUSH_SENTINEL),
@@ -227,7 +229,6 @@ impl LockFreeAudioInput {
         }
 
         let stamp_ms = now_us / 1_000;
-        self.shared.dtx_silent.store(false, Ordering::Release);
 
         let avail_slots = self.producer.slots();
         let max_frames_fit = avail_slots / self.channels;
@@ -248,6 +249,7 @@ impl LockFreeAudioInput {
             chunk.fill_from_iter(iter);
         }
 
+        self.clear_dtx_silent_after_push();
         self.shared.last_push_ms.store(stamp_ms, Ordering::Release);
         self.update_queued_frames();
     }
@@ -261,8 +263,6 @@ impl LockFreeAudioInput {
         if frame_count == 0 {
             return;
         }
-
-        self.shared.dtx_silent.store(false, Ordering::Release);
 
         let avail_slots = self.producer.slots();
         let max_frames_fit = avail_slots / self.channels;
@@ -278,6 +278,7 @@ impl LockFreeAudioInput {
             chunk.fill_from_iter(samples[..samples_to_write].iter().copied());
         }
 
+        self.clear_dtx_silent_after_push();
         self.shared.last_push_ms.store(now_ms, Ordering::Release);
         self.update_queued_frames();
     }
@@ -370,6 +371,18 @@ impl LockFreeAudioInput {
         }
     }
 
+    #[inline]
+    fn clear_dtx_silent_after_push(&self) {
+        // Samples are already committed to `self.producer` before clearing `dtx_silent`, and
+        // `dtx_wake_epoch` is bumped before `dtx_silent` turns `false` so a consumer reading
+        // `dtx_silent` then `dtx_wake_epoch` never observes `dtx_silent == false` without the
+        // matching wake epoch.
+        if self.shared.dtx_silent.load(Ordering::Acquire) {
+            self.shared.dtx_wake_epoch.fetch_add(1, Ordering::Release);
+            self.shared.dtx_silent.store(false, Ordering::Release);
+        }
+    }
+
     fn update_queued_frames(&self) {
         let queued_samples = self.capacity_samples.saturating_sub(self.producer.slots());
         self.shared
@@ -396,6 +409,7 @@ pub struct LockFreeAudioOutput {
     /// Last emitted sample per channel for click-free exponential decay to silence.
     last_out: Vec<f32>,
     primed: bool,
+    seen_dtx_wake_epoch: u64,
     pi_integral: f64,
     smoothed_target_frames: f64,
     /// Pre-allocated scratch buffer for zero-allocation channel conversion.
@@ -469,8 +483,33 @@ impl LockFreeAudioOutput {
             .queued_frames
             .store(avail_frames, Ordering::Relaxed);
 
+        let callback_in_frames = (out_frames as f64 * self.base_step).ceil() as usize + 4;
+        let dtx_preroll_frames = (10.0 * self.in_frames_per_ms).round().max(4.0) as usize;
+        let pkt_in_frames = (self.config.expected_packet_interval_ms.max(0.0)
+            * self.in_frames_per_ms)
+            .ceil() as usize;
+        let prime_threshold = target_frames
+            .max(dtx_preroll_frames)
+            .max(callback_in_frames.saturating_add(pkt_in_frames));
+
+        // Re-prime smoothly when exiting DTX silence if fewer than `prime_threshold` frames are
+        // queued so a single wake packet never triggers an immediate underrun.
+        let wake_epoch = self.shared.dtx_wake_epoch.load(Ordering::Acquire);
+        if wake_epoch != self.seen_dtx_wake_epoch {
+            self.seen_dtx_wake_epoch = wake_epoch;
+            if avail_frames < prime_threshold {
+                self.reset_playback_state();
+                self.shared
+                    .queued_frames
+                    .store(self.consumer.slots() / ch, Ordering::Relaxed);
+                self.shared.rate_ppm_offset.store(0, Ordering::Relaxed);
+                self.fade_to_silence_f32(out);
+                return;
+            }
+        }
+
         if !self.primed {
-            if avail_frames < target_frames {
+            if avail_frames < prime_threshold {
                 self.pi_integral = 0.0;
                 self.shared.rate_ppm_offset.store(0, Ordering::Relaxed);
                 self.fade_to_silence_f32(out);
@@ -485,7 +524,7 @@ impl LockFreeAudioOutput {
 
         self.top_up_history();
         if self.hist_len < 3 {
-            if !dtx_silent {
+            if !dtx_silent && !self.shared.dtx_silent.load(Ordering::Acquire) {
                 self.shared.underruns.fetch_add(1, Ordering::Relaxed);
             }
             self.reset_playback_state();
@@ -515,7 +554,7 @@ impl LockFreeAudioOutput {
         for frame_idx in 0..out_frames {
             self.top_up_history();
             if self.hist_len < 3 {
-                if !self.shared.dtx_silent.load(Ordering::Acquire) {
+                if !dtx_silent && !self.shared.dtx_silent.load(Ordering::Acquire) {
                     self.shared.underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 self.reset_playback_state();
@@ -768,7 +807,9 @@ pub fn lock_free_audio_pair(
     let max_target_frames = (f64::from(config.max_target_ms) * in_frames_per_ms)
         .round()
         .max(min_target_frames as f64) as usize;
-    let capacity_frames = (f64::from(config.max_ms) * in_frames_per_ms)
+    let min_burst_ms = 200u32.max(config.max_target_ms.saturating_mul(4));
+    let effective_max_ms = config.max_ms.max(min_burst_ms);
+    let capacity_frames = (f64::from(effective_max_ms) * in_frames_per_ms)
         .round()
         .max((max_target_frames * 2) as f64)
         .max(DEFAULT_FRAME_SAMPLES as f64) as usize;
@@ -801,6 +842,7 @@ pub fn lock_free_audio_pair(
         frac_pos: 0.0,
         last_out: vec![0.0; ch],
         primed: false,
+        seen_dtx_wake_epoch: 0,
         pi_integral: 0.0,
         smoothed_target_frames: min_target_frames as f64,
         scratch: vec![0.0; SCRATCH_FRAMES * ch],
@@ -1306,5 +1348,201 @@ mod tests {
             max_step < 1_500,
             "unexpected discontinuity in resampled mic capture: max_step={max_step}"
         );
+    }
+
+    #[test]
+    fn wifi_wake_burst_ten_packets_produces_zero_overruns_and_drains_smoothly() {
+        let (mut input, mut output) =
+            lock_free_audio_pair(48_000, 44_100, 2, AdaptiveJitterConfig::default());
+        let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.35);
+        let mut seq = 0u32;
+        let mut now_us = 0u64;
+
+        // Pre-fill 20 ms and settle steady-state 48 kHz -> 44.1 kHz playback.
+        for _ in 0..4 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+            seq += 1;
+            now_us += 5_000;
+        }
+        for step in 0u32..40 {
+            let out_frames = if step % 2 == 0 { 220 } else { 221 };
+            let mut out = vec![0.0_f32; out_frames * 2];
+            output.pull_f32_scaled(&mut out, 1.0, now_us / 1_000);
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+            seq += 1;
+            now_us += 5_000;
+        }
+
+        // Inject a sudden 10-packet (50 ms = 2,400 frames) Wi-Fi wake burst all at once.
+        for _ in 0..10 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+            seq += 1;
+        }
+        let peak_10 = output.stats().base.queued_frames;
+        assert!(
+            peak_10 >= 2_400,
+            "expected burst to queue at least 2400 frames, got {peak_10}"
+        );
+        assert_eq!(output.stats().base.overruns, 0);
+
+        // Continue steady playback and verify the PI controller drains excess without exceeding ±3000 ppm.
+        for step in 0u32..800 {
+            let out_frames = if step % 2 == 0 { 220 } else { 221 };
+            let mut out = vec![0.0_f32; out_frames * 2];
+            output.pull_f32_scaled(&mut out, 1.0, now_us / 1_000);
+            let ppm = output.stats().rate_ppm_offset;
+            assert!(ppm.abs() <= 3_000, "ppm out of bounds: {ppm}");
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+            seq += 1;
+            now_us += 5_000;
+        }
+        let after_10 = output.stats();
+        assert_eq!(after_10.base.overruns, 0);
+        assert_eq!(after_10.base.underruns, 0);
+        assert!(
+            after_10.base.queued_frames < peak_10 - 300,
+            "expected queue to drain from {peak_10}, got {}",
+            after_10.base.queued_frames
+        );
+
+        // Now inject an even larger 20-packet (100 ms = 4,800 frames) wake burst.
+        for _ in 0..20 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+            seq += 1;
+        }
+        let peak_20 = output.stats().base.queued_frames;
+        assert_eq!(output.stats().base.overruns, 0);
+        for step in 0u32..800 {
+            let out_frames = if step % 2 == 0 { 220 } else { 221 };
+            let mut out = vec![0.0_f32; out_frames * 2];
+            output.pull_f32_scaled(&mut out, 1.0, now_us / 1_000);
+            let ppm = output.stats().rate_ppm_offset;
+            assert!(ppm.abs() <= 3_000, "ppm out of bounds: {ppm}");
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+            seq += 1;
+            now_us += 5_000;
+        }
+        let final_stats = output.stats();
+        assert_eq!(final_stats.base.overruns, 0);
+        assert_eq!(final_stats.base.underruns, 0);
+        assert!(
+            final_stats.base.queued_frames < peak_20 - 300,
+            "expected queue to drain from {peak_20}, got {}",
+            final_stats.base.queued_frames
+        );
+    }
+
+    #[test]
+    fn repeated_dtx_silence_to_active_youtube_speech_zero_underruns_and_overruns() {
+        for &cb_frames in &[128usize, 512usize] {
+            let (mut input, mut output) =
+                lock_free_audio_pair(48_000, 44_100, 2, AdaptiveJitterConfig::default());
+            let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.35);
+            let mut out = vec![0.0_f32; cb_frames * 2];
+            let mut seq = 0u32;
+            let mut now_us = 0u64;
+            let mut next_cb_us = 0.0_f64;
+            let cb_period_us = (cb_frames as f64) * 1_000_000.0 / 44_100.0;
+
+            let drain_callbacks_until =
+                |limit_us: u64,
+                 output: &mut LockFreeAudioOutput,
+                 out: &mut [f32],
+                 next_cb_us: &mut f64,
+                 saw_energy: &mut bool| {
+                    while *next_cb_us <= limit_us as f64 {
+                        output.pull_f32_scaled(out, 1.0, (*next_cb_us / 1_000.0) as u64);
+                        if out.iter().any(|&s| s.abs() > 0.05) {
+                            *saw_energy = true;
+                        }
+                        *next_cb_us += cb_period_us;
+                    }
+                };
+
+            // 6 speech -> DTX silence -> wake cycles mixing sustained pauses and short pauses.
+            let pauses_ms = [1_500u64, 25, 1_200, 35, 1_000, 20];
+            for (cycle, &pause_ms) in pauses_ms.iter().enumerate() {
+                let mut saw_energy = false;
+                for _ in 0..25 {
+                    let pcm = tone.next_s16le_bytes(240);
+                    input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+                    seq += 1;
+                    drain_callbacks_until(
+                        now_us,
+                        &mut output,
+                        &mut out,
+                        &mut next_cb_us,
+                        &mut saw_energy,
+                    );
+                    now_us += 5_000;
+                }
+                assert!(
+                    saw_energy,
+                    "expected audio energy during active speech cycle {cycle} (cb_frames={cb_frames})"
+                );
+
+                // Enter DTX silence and send keepalives every 500 ms for sustained pauses.
+                input.push_dtx_keepalive(seq, now_us / 1_000);
+                seq += 1;
+                let pause_end_us = now_us + pause_ms * 1_000;
+                let mut next_keepalive_us = now_us + 500_000;
+                let mut ignored_energy = false;
+                while now_us < pause_end_us {
+                    if now_us >= next_keepalive_us {
+                        input.push_dtx_keepalive(seq, now_us / 1_000);
+                        seq += 1;
+                        next_keepalive_us += 500_000;
+                    }
+                    drain_callbacks_until(
+                        now_us,
+                        &mut output,
+                        &mut out,
+                        &mut next_cb_us,
+                        &mut ignored_energy,
+                    );
+                    now_us += 5_000;
+                }
+            }
+
+            // Final active speech segment after the last short pause.
+            let mut final_energy = false;
+            for _ in 0..25 {
+                let pcm = tone.next_s16le_bytes(240);
+                input.push_sequenced_s16le_bytes_us(seq, &pcm, now_us);
+                seq += 1;
+                drain_callbacks_until(
+                    now_us,
+                    &mut output,
+                    &mut out,
+                    &mut next_cb_us,
+                    &mut final_energy,
+                );
+                now_us += 5_000;
+            }
+            assert!(
+                final_energy,
+                "expected audio energy after final DTX wake (cb_frames={cb_frames})"
+            );
+
+            let stats = output.stats();
+            assert_eq!(
+                stats.base.underruns, 0,
+                "unexpected underruns with cb_frames={cb_frames}"
+            );
+            assert_eq!(
+                stats.base.overruns, 0,
+                "unexpected overruns with cb_frames={cb_frames}"
+            );
+            assert_eq!(
+                stats.base.deadman_silenced, 0,
+                "unexpected deadman silence with cb_frames={cb_frames}"
+            );
+        }
     }
 }
