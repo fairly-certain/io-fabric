@@ -1,11 +1,15 @@
-//! Real-time audio DSP (drift-compensating ASRC ring buffer, 40 ms privacy deadman,
-//! N-track mixer) and OS audio backends (Linux `PipeWire` zero-root virtual mic/capture/playback,
+//! Real-time audio DSP (lock-free `rtrb` SPSC datapath, adaptive PI cubic ASRC jitter buffer,
+//! 40 ms privacy deadman, DTX silence suppression, IMA-ADPCM compact codec + PLC, N-track mixer)
+//! and OS audio backends (Linux `PipeWire` zero-root virtual mic/capture/playback,
 //! macOS native `CoreAudio` via `cpal`).
 
 #![forbid(unsafe_code)]
 
+pub mod codec;
+pub mod dtx;
 pub mod mixer;
 pub mod ring;
+pub mod rt;
 pub mod tone;
 
 #[cfg(target_os = "linux")]
@@ -13,10 +17,20 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+pub use codec::{
+    AUDIO_PACKET_HEADER_LEN, AudioCodec, AudioPacket, AudioStreamDecoder, CodecError,
+    DecodedAudioChunk, FLAG_DTX_SILENCE, IOA1_MAGIC, IOA2_MAGIC, ImaAdpcmDecoder, ImaAdpcmEncoder,
+    MAX_AUDIO_PACKET_PAYLOAD_LEN, PacketLossConcealer,
+};
+pub use dtx::{DtxConfig, DtxDecision, DtxGate, DtxStats};
 pub use mixer::{AudioMixer, tenths_db_to_linear};
 pub use ring::{
     AUDIO_DEADMAN_MS, DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ, DriftCompensatingRing,
     PLAYBACK_DEADMAN_MS, RingStats,
+};
+pub use rt::{
+    AdaptiveJitterConfig, LockFreeAudioControl, LockFreeAudioInput, LockFreeAudioOutput,
+    LockFreeMicInput, LockFreeMicOutput, RtRingStats, lock_free_audio_pair, lock_free_mic_pair,
 };
 pub use tone::ToneGenerator;
 
