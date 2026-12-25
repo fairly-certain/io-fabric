@@ -5,7 +5,8 @@ use crate::identity::{FabricIdentity, NodeFingerprint, is_valid_ml_dsa_65_spki_d
 use crate::wire::{AudioFrame, ControlMessage, MAX_CONTROL_FRAME_LEN};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
-    ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig,
+    ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, MtuDiscoveryConfig,
+    RecvStream, SendStream, ServerConfig, TransportConfig,
 };
 use rustls::client::AlwaysResolvesClientRawPublicKeys;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -14,12 +15,21 @@ use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, Uni
 use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
 const ALPN_IO_FABRIC: &[u8] = b"io-fabric/1";
+const DATAGRAM_BUFFER_BYTES: usize = 512 * 1024;
+const UDP_SOCKET_BUFFER_TARGET_BYTES: usize = 1024 * 1024;
+const UDP_SOCKET_BUFFER_FALLBACKS: [usize; 3] =
+    [UDP_SOCKET_BUFFER_TARGET_BYTES, 512 * 1024, 256 * 1024];
+const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const QUIC_INITIAL_MTU: u16 = 1280;
+const QUIC_MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
 
 /// Transport errors returned by [`QuicPeer`] and [`FabricConnection`].
 #[derive(Debug, Error)]
@@ -227,14 +237,36 @@ impl ClientCertVerifier for RpkClientVerifier {
 fn fabric_transport_config() -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     cfg.max_idle_timeout(Some(
-        Duration::from_secs(15)
-            .try_into()
-            .expect("valid idle timeout"),
+        IdleTimeout::try_from(QUIC_MAX_IDLE_TIMEOUT).expect("valid idle timeout"),
     ));
-    cfg.keep_alive_interval(Some(Duration::from_secs(3)));
-    cfg.datagram_receive_buffer_size(Some(256 * 1024));
-    cfg.datagram_send_buffer_size(256 * 1024);
+    cfg.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
+    cfg.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
+    cfg.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
+    // Keep min_mtu at RFC 9000's 1200 default so 1280-MTU tunnels still handshake and
+    // blackhole-recover, while immediately allowing 1200+ byte audio datagrams without fragmentation.
+    cfg.initial_mtu(QUIC_INITIAL_MTU);
+    let mut mtu_discovery = MtuDiscoveryConfig::default();
+    mtu_discovery.upper_bound(QUIC_MTU_DISCOVERY_UPPER_BOUND);
+    cfg.mtu_discovery_config(Some(mtu_discovery));
     Arc::new(cfg)
+}
+
+fn set_udp_buffer_best_effort(apply: impl Fn(usize) -> std::io::Result<()>) {
+    for size in UDP_SOCKET_BUFFER_FALLBACKS {
+        if apply(size).is_ok() {
+            return;
+        }
+    }
+}
+
+fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket, std::io::Error> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    // Best-effort sizing: tolerate Linux rmem_max/wmem_max clamping and macOS ENOBUFS/maxsockbuf limits.
+    set_udp_buffer_best_effort(|size| socket.set_recv_buffer_size(size));
+    set_udp_buffer_best_effort(|size| socket.set_send_buffer_size(size));
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
 /// Listening and dialling `io-fabric` QUIC peer.
@@ -277,7 +309,16 @@ impl QuicPeer {
         let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
         server_cfg.transport_config(fabric_transport_config());
 
-        let endpoint = Endpoint::server(server_cfg, addr)?;
+        let udp_socket = bind_tuned_udp_socket(addr)?;
+        let runtime = quinn::default_runtime().ok_or_else(|| {
+            TransportError::Config("no async runtime found for QUIC endpoint".into())
+        })?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            udp_socket,
+            runtime,
+        )?;
         Ok(Self {
             endpoint,
             identity,
@@ -412,7 +453,7 @@ impl FabricConnection {
         &self,
     ) -> Result<(ControlSender, ControlReceiver), TransportError> {
         let (send, recv) = self.conn.open_bi().await?;
-        Ok((ControlSender(send), ControlReceiver(recv)))
+        Ok((ControlSender(send), ControlReceiver::new(recv)))
     }
 
     /// Accept a bidirectional reliable control stream (server side).
@@ -420,7 +461,7 @@ impl FabricConnection {
         &self,
     ) -> Result<(ControlSender, ControlReceiver), TransportError> {
         let (send, recv) = self.conn.accept_bi().await?;
-        Ok((ControlSender(send), ControlReceiver(recv)))
+        Ok((ControlSender(send), ControlReceiver::new(recv)))
     }
 
     /// Close this peer connection immediately with an application reason.
@@ -448,30 +489,81 @@ impl ControlSender {
     }
 }
 
-/// Framed JSON control-stream reader.
+/// Cancel-safe framed JSON control-stream reader.
 #[derive(Debug)]
-pub struct ControlReceiver(RecvStream);
+pub struct ControlReceiver {
+    stream: RecvStream,
+    header: [u8; 4],
+    header_read: usize,
+    expected_len: Option<usize>,
+    body: Vec<u8>,
+    body_read: usize,
+}
 
 impl ControlReceiver {
-    /// Read the next length-prefixed JSON [`ControlMessage`].
-    pub async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
-        let mut len_buf = [0u8; 4];
-        self.0
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(|e| TransportError::Wire(format!("control header read failed: {e}")))?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_CONTROL_FRAME_LEN {
-            return Err(TransportError::Wire(format!(
-                "invalid control frame length {len}"
-            )));
+    fn new(stream: RecvStream) -> Self {
+        Self {
+            stream,
+            header: [0u8; 4],
+            header_read: 0,
+            expected_len: None,
+            body: Vec::new(),
+            body_read: 0,
         }
-        let mut body = vec![0u8; len];
-        self.0
-            .read_exact(&mut body)
-            .await
-            .map_err(|e| TransportError::Wire(format!("control body read failed: {e}")))?;
-        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Read the next length-prefixed JSON [`ControlMessage`].
+    ///
+    /// Dropping this future mid-frame preserves buffered bytes so it is cancel-safe inside
+    /// `tokio::select!`.
+    pub async fn recv(&mut self) -> Result<ControlMessage, TransportError> {
+        loop {
+            if let Some(len) = self.expected_len {
+                if self.body_read == len {
+                    let result = serde_json::from_slice(&self.body[..len]);
+                    self.header_read = 0;
+                    self.expected_len = None;
+                    self.body.clear();
+                    self.body_read = 0;
+                    return Ok(result?);
+                }
+                let n = self
+                    .stream
+                    .read(&mut self.body[self.body_read..len])
+                    .await
+                    .map_err(|e| TransportError::Wire(format!("control body read failed: {e}")))?
+                    .ok_or_else(|| {
+                        TransportError::Wire("control body read failed: unexpected EOF".into())
+                    })?;
+                self.body_read += n;
+            } else {
+                while self.header_read < self.header.len() {
+                    let n = self
+                        .stream
+                        .read(&mut self.header[self.header_read..])
+                        .await
+                        .map_err(|e| {
+                            TransportError::Wire(format!("control header read failed: {e}"))
+                        })?
+                        .ok_or_else(|| {
+                            TransportError::Wire(
+                                "control header read failed: unexpected EOF".into(),
+                            )
+                        })?;
+                    self.header_read += n;
+                }
+                let len = u32::from_le_bytes(self.header) as usize;
+                if len == 0 || len > MAX_CONTROL_FRAME_LEN {
+                    self.header_read = 0;
+                    return Err(TransportError::Wire(format!(
+                        "invalid control frame length {len}"
+                    )));
+                }
+                self.body.resize(len, 0);
+                self.body_read = 0;
+                self.expected_len = Some(len);
+            }
+        }
     }
 }
 
@@ -568,5 +660,133 @@ mod tests {
 
         let result = client.connect(addr, Some(wrong_pin)).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn quic_300_datagram_burst_absorbs_with_zero_drops() {
+        const BURST_COUNT: usize = 300;
+        const PAYLOAD_LEN: usize = 960;
+
+        let client =
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PeerPinPolicy::AnyMlDsa65Rpk).unwrap();
+        let client_fp = client.fingerprint();
+        let server = QuicPeer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            PeerPinPolicy::Pinned(client_fp),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_fp = server.fingerprint();
+        let burst_enqueued = Arc::new(tokio::sync::Notify::new());
+        let burst_enqueued_rx = Arc::clone(&burst_enqueued);
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            // Hold off draining until the client has pushed the full 300-datagram burst so
+            // Quinn's 512 KiB send/receive buffers and tuned UDP sockets must absorb the spike.
+            burst_enqueued_rx.notified().await;
+
+            let mut seen = [false; BURST_COUNT];
+            let mut received = 0usize;
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while received < BURST_COUNT {
+                    let frame = conn.recv_audio_frame().await.unwrap();
+                    assert_eq!(frame.track_id, 2);
+                    assert_eq!(frame.payload.len(), PAYLOAD_LEN);
+                    let seq = usize::try_from(frame.seq).unwrap();
+                    assert!(seq < BURST_COUNT, "unexpected seq {seq}");
+                    assert!(!seen[seq], "duplicate seq {seq}");
+                    seen[seq] = true;
+                    received += 1;
+                }
+            })
+            .await
+            .expect("timed out waiting for 300-datagram burst");
+
+            let dropped = seen.iter().filter(|&&present| !present).count();
+            assert_eq!(received, BURST_COUNT);
+            assert_eq!(dropped, 0);
+        });
+
+        let conn = client.connect(addr, Some(server_fp)).await.unwrap();
+        let payload = Bytes::from(vec![0x3Cu8; PAYLOAD_LEN]);
+        for seq in 0..BURST_COUNT {
+            conn.send_audio_frame(&AudioFrame {
+                track_id: 2,
+                seq: u32::try_from(seq).unwrap(),
+                sample_rate_hz: 48_000,
+                channels: 2,
+                codec: WireCodec::PcmS16Le,
+                flags: 0,
+                payload: payload.clone(),
+            })
+            .unwrap();
+        }
+        burst_enqueued.notify_one();
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quic_supports_1200_byte_audio_datagram_immediately() {
+        const RAW_DGRAM_LEN: usize = 1220;
+
+        let client =
+            QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PeerPinPolicy::AnyMlDsa65Rpk).unwrap();
+        let client_fp = client.fingerprint();
+        let server = QuicPeer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            PeerPinPolicy::Pinned(client_fp),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_fp = server.fingerprint();
+
+        let expected_audio = Bytes::from(vec![0x5Au8; crate::wire::MAX_AUDIO_PAYLOAD_LEN]);
+        let expected_audio_rx = expected_audio.clone();
+        let expected_raw = Bytes::from(vec![0xA5u8; RAW_DGRAM_LEN]);
+        let expected_raw_rx = expected_raw.clone();
+
+        let server_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), conn.recv_audio_frame())
+                .await
+                .expect("timed out waiting for max-size IOA1 datagram")
+                .unwrap();
+            assert_eq!(frame.track_id, 1);
+            assert_eq!(frame.seq, 0);
+            assert_eq!(frame.payload, expected_audio_rx);
+
+            let raw = tokio::time::timeout(Duration::from_secs(5), conn.conn.read_datagram())
+                .await
+                .expect("timed out waiting for 1220-byte raw QUIC datagram")
+                .unwrap();
+            assert_eq!(raw, expected_raw_rx);
+        });
+
+        let conn = client.connect(addr, Some(server_fp)).await.unwrap();
+        let max_dgram = conn
+            .conn
+            .max_datagram_size()
+            .expect("QUIC datagrams must be enabled");
+        assert!(
+            max_dgram >= RAW_DGRAM_LEN,
+            "initial_mtu must allow >= {RAW_DGRAM_LEN}-byte datagrams immediately, got {max_dgram}"
+        );
+
+        conn.send_audio_frame(&AudioFrame {
+            track_id: 1,
+            seq: 0,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            codec: WireCodec::PcmS16Le,
+            flags: 0,
+            payload: expected_audio,
+        })
+        .unwrap();
+        conn.conn.send_datagram(expected_raw).unwrap();
+
+        server_task.await.unwrap();
     }
 }

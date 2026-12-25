@@ -42,6 +42,7 @@ rustls = { version = "=0.23.48", default-features = false, features = ["std", "a
 serde = { version = "=1.0.230", features = ["derive"] } # wire & manifest serialisation
 serde_json = "=1.0.157" # JSON manifest, control messages, and simulation output
 sha2 = "=0.11.1" # SHA-256 node fingerprints and lease track digests
+socket2 = { version = "=0.6.7", default-features = false } # UDP SO_RCVBUF/SO_SNDBUF tuning for bursty QUIC audio datagrams (already in lockfile via quinn)
 tempfile = "=3.27.0" # dev only: disposable local identity stores and Unix socket fixtures
 thiserror = "=2.0.21" # typed errors across workspace crates
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process", "signal"] } # async runtime for QUIC transport and PipeWire I/O
