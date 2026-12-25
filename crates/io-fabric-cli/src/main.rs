@@ -135,6 +135,7 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             virtual_mic: a.virtual_mic,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
             live_gain: None,
+            remote_latency_ms: None,
             dtx: a.dtx,
             fec: a.fec,
             adaptive: a.adaptive,
@@ -373,21 +374,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!("  Trusted:     {} peer(s)", status.trusted_peers.len());
                 println!("  Live links:  {}", status.peers.len());
                 for p in &status.peers {
-                    println!(
-                        "    - {} ({}) {:?} rtt={:?}ms profile={} fec={} tx={} rx={} reord={} fec_rec={} plc={} dtx_sup={}",
-                        p.peer_id,
-                        p.remote_addr,
-                        p.state,
-                        p.rtt_ms,
-                        p.active_profile,
-                        p.fec_enabled,
-                        p.tx_packets,
-                        p.rx_packets,
-                        p.reordered_recovered,
-                        p.fec_recovered,
-                        p.plc_concealed,
-                        p.dtx_suppressed_frames,
-                    );
+                    println!("{}", format_peer_status_line(p));
                 }
             }
             Ok(())
@@ -616,6 +603,29 @@ fn build_connect_link_spec(
         adaptive: audio.adaptive,
         codec: Some(audio.codec.into()),
     }
+}
+
+fn format_peer_status_line(p: &io_fabric_protocol::PeerLinkSnapshot) -> String {
+    let out_lat = if p.remote_output_latency_ms > 0 {
+        format!(" out_lat={}ms", p.remote_output_latency_ms)
+    } else {
+        String::new()
+    };
+    format!(
+        "    - {} ({}) {:?} rtt={:?}ms{out_lat} profile={} fec={} tx={} rx={} reord={} fec_rec={} plc={} dtx_sup={}",
+        p.peer_id,
+        p.remote_addr,
+        p.state,
+        p.rtt_ms,
+        p.active_profile,
+        p.fec_enabled,
+        p.tx_packets,
+        p.rx_packets,
+        p.reordered_recovered,
+        p.fec_recovered,
+        p.plc_concealed,
+        p.dtx_suppressed_frames,
+    )
 }
 
 fn format_link_flags(link: &PeerLinkSpec) -> String {
@@ -1152,5 +1162,47 @@ mod tests {
             }
             other => panic!("expected Command::Bench, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_peer_status_line_omits_zero_and_shows_nonzero_out_lat() {
+        let mut snap = io_fabric_protocol::PeerLinkSnapshot {
+            peer_id: PeerId::new("mac").expect("valid peer"),
+            remote_addr: "192.168.0.12:45454".to_owned(),
+            fingerprint: None,
+            state: io_fabric_protocol::PeerLinkState::Connected,
+            rtt_ms: Some(6),
+            tx_packets: 100,
+            rx_packets: 99,
+            audio_queued_frames: 480,
+            audio_underruns: 0,
+            audio_overruns: 0,
+            audio_deadman: 0,
+            mic_queued_frames: 0,
+            mic_underruns: 0,
+            mic_deadman: 0,
+            gain_tenths_db: 0,
+            reordered_recovered: 1,
+            fec_recovered: 2,
+            plc_concealed: 3,
+            dtx_suppressed_frames: 4,
+            active_profile: "LAN PCM".to_owned(),
+            fec_enabled: false,
+            remote_output_latency_ms: 0,
+            remote_manifest: None,
+        };
+
+        let zero_line = format_peer_status_line(&snap);
+        assert!(
+            !zero_line.contains("out_lat="),
+            "expected out_lat omitted when 0, got: {zero_line}"
+        );
+
+        snap.remote_output_latency_ms = 220;
+        let nonzero_line = format_peer_status_line(&snap);
+        assert!(
+            nonzero_line.contains(" rtt=Some(6)ms out_lat=220ms profile=LAN PCM"),
+            "expected out_lat=220ms in line, got: {nonzero_line}"
+        );
     }
 }

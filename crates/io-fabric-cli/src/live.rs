@@ -16,7 +16,7 @@ use io_fabric_transport::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -137,6 +137,10 @@ pub(crate) struct LivePatchConfig {
     pub(crate) remote_audio_gain_tenths_db: i16,
     /// Optional lock-free live gain handle for zero-reconnect ducking and `SetTrackGain` updates.
     pub(crate) live_gain: Option<LiveGainControl>,
+    /// Optional shared live estimate of remote playback + one-way network latency in ms,
+    /// updated from incoming `LinkFeedback` so Linux virtual playback sinks (e.g. `PipeWire`
+    /// `"IO Fabric Headphones"`) can advertise live lip-sync latency without locking.
+    pub(crate) remote_latency_ms: Option<Arc<AtomicU32>>,
     /// Enable silence suppression (DTX / 2 Hz keepalive) on outgoing audio streams.
     pub(crate) dtx: bool,
     /// Enable 1-packet in-band piggyback IMA-ADPCM FEC for single-packet loss recovery.
@@ -369,10 +373,43 @@ pub(crate) async fn run_patch(
     Ok(())
 }
 
+/// Fold remote playback latency (in tenths of ms) and link RTT (in ms) into a rounded
+/// total one-way audio output latency estimate in milliseconds.
+/// Returns `0` when the remote peer reports `0` (not playing audio).
+pub(crate) const fn compute_total_remote_latency_ms(
+    output_latency_tenths_ms: u32,
+    rtt_ms: u32,
+) -> u32 {
+    if output_latency_tenths_ms == 0 {
+        return 0;
+    }
+    let playback_ms = output_latency_tenths_ms.saturating_add(5) / 10;
+    playback_ms.saturating_add(rtt_ms / 2)
+}
+
+/// Encode hardware output latency (ms) and ring-buffered queued frames into tenths of ms.
+pub(crate) fn encode_output_latency_tenths_ms(
+    hw_latency_ms: f64,
+    queued_frames: usize,
+    sample_rate_hz: u32,
+) -> u32 {
+    let queued_ms = if sample_rate_hz > 0 {
+        (queued_frames as f64) * 1_000.0 / f64::from(sample_rate_hz)
+    } else {
+        0.0
+    };
+    let total_ms = (hw_latency_ms.max(0.0) + queued_ms).max(0.0);
+    if !total_ms.is_finite() {
+        return 0;
+    }
+    (total_ms * 10.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
 /// Live session stats snapshot reported periodically to callers (such as `io-fabric daemon`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SessionStats {
     pub(crate) rtt_ms: u32,
+    pub(crate) remote_output_latency_ms: u32,
     pub(crate) tx_packets: u64,
     pub(crate) rx_packets: u64,
     pub(crate) reordered_recovered: u64,
@@ -394,8 +431,13 @@ async fn run_duplex_session(
     run_connected_session(conn, cfg, ctrl, None, move |st| {
         tick_count += 1;
         if tick_count % 2 == 1 {
+            let out_lat = if st.remote_output_latency_ms > 0 {
+                format!(" | out_lat={}ms", st.remote_output_latency_ms)
+            } else {
+                String::new()
+            };
             println!(
-                "live | rtt={}ms | profile={} | fec={} | tx={} pkts | rx={} pkts | reord={} fec_rec={} plc={} dtx_sup={} | audio_q={}f (ur={} ov={} dm={}) | mic_q={}f (ur={} dm={})",
+                "live | rtt={}ms{out_lat} | profile={} | fec={} | tx={} pkts | rx={} pkts | reord={} fec_rec={} plc={} dtx_sup={} | audio_q={}f (ur={} ov={} dm={}) | mic_q={}f (ur={} dm={})",
                 st.rtt_ms,
                 st.active_profile,
                 st.fec_enabled,
@@ -477,6 +519,10 @@ where
         .live_gain
         .clone()
         .unwrap_or_else(|| LiveGainControl::new(cfg.remote_audio_gain_tenths_db));
+    let remote_latency_atomic = cfg
+        .remote_latency_ms
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
 
     #[cfg(target_os = "macos")]
     let mac_playback = if cfg.play_remote_audio {
@@ -488,9 +534,10 @@ where
         )
         .map_err(|e| format!("failed to open macOS CoreAudio output: {e}"))?;
         println!(
-            "Playing remote audio to macOS output: {} ({} Hz direct CoreAudio lock-free ASRC)",
+            "Playing remote audio to macOS output: {} ({} Hz direct CoreAudio lock-free ASRC, hw_lat={:.1}ms)",
             pb.device_name(),
-            pb.output_sample_rate_hz()
+            pb.output_sample_rate_hz(),
+            pb.hardware_output_latency_ms()
         );
         Some(Arc::new(pb))
     } else {
@@ -676,6 +723,7 @@ where
     if let Some((mut ctrl_tx, mut ctrl_rx)) = ctrl {
         let conn_fb = conn.clone();
         let running_fb = Arc::clone(&running);
+        let play_remote_audio = cfg.play_remote_audio;
         let stereo_ctrl_fb = stereo_ctrl.clone();
         let mic_ctrl_fb = mic_ctrl.clone();
         #[cfg(target_os = "macos")]
@@ -729,6 +777,38 @@ where
                 let max_jitter_us = stereo_jitter_us.max(mic_jitter_us);
                 let jitter_ms_tenths = (max_jitter_us / 100).min(u32::from(u16::MAX)) as u16;
                 let rtt_ms = conn_fb.rtt().as_millis().min(u128::from(u32::MAX)) as u32;
+                let output_latency_tenths_ms = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some(pb) = &mac_pb_fb {
+                            encode_output_latency_tenths_ms(
+                                pb.hardware_output_latency_ms(),
+                                pb.stats().queued_frames,
+                                DEFAULT_SAMPLE_RATE_HZ,
+                            )
+                        } else if play_remote_audio {
+                            encode_output_latency_tenths_ms(
+                                0.0,
+                                stereo_ctrl_fb.ring_stats().queued_frames,
+                                DEFAULT_SAMPLE_RATE_HZ,
+                            )
+                        } else {
+                            0
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        if play_remote_audio {
+                            encode_output_latency_tenths_ms(
+                                0.0,
+                                stereo_ctrl_fb.ring_stats().queued_frames,
+                                DEFAULT_SAMPLE_RATE_HZ,
+                            )
+                        } else {
+                            0
+                        }
+                    }
+                };
                 let msg = ControlMessage::LinkFeedback {
                     loss_pct_hundredths,
                     jitter_ms_tenths,
@@ -736,6 +816,7 @@ where
                     reordered_recovered: reord_fb.load(Ordering::Relaxed),
                     fec_recovered: fec_rec_fb.load(Ordering::Relaxed),
                     plc_concealed: plc_fb.load(Ordering::Relaxed),
+                    output_latency_tenths_ms,
                 };
                 if ctrl_tx.send(&msg).await.is_err() {
                     break;
@@ -743,6 +824,8 @@ where
             }
         }));
 
+        let conn_ctrl = conn.clone();
+        let remote_lat_ctrl = Arc::clone(&remote_latency_atomic);
         let running_ctrl = Arc::clone(&running);
         let live_profile_ctrl = live_profile.clone();
         let adaptive_cfg = cfg.adaptive_config.unwrap_or_default();
@@ -758,8 +841,19 @@ where
                         loss_pct_hundredths,
                         jitter_ms_tenths,
                         rtt_ms,
+                        output_latency_tenths_ms,
                         ..
                     } => {
+                        let effective_rtt = if rtt_ms > 0 {
+                            rtt_ms
+                        } else {
+                            conn_ctrl.rtt().as_millis().min(u128::from(u32::MAX)) as u32
+                        };
+                        let total_lat_ms = compute_total_remote_latency_ms(
+                            output_latency_tenths_ms,
+                            effective_rtt,
+                        );
+                        remote_lat_ctrl.store(total_lat_ms, Ordering::Release);
                         if let Some(lp) = &live_profile_ctrl {
                             let decision = controller.update(LinkTelemetrySample {
                                 now_ms: start.elapsed().as_millis() as u64,
@@ -872,6 +966,7 @@ where
                 };
                 on_stats(SessionStats {
                     rtt_ms: conn.rtt().as_millis() as u32,
+                    remote_output_latency_ms: remote_latency_atomic.load(Ordering::Acquire),
                     tx_packets: tx_packets.load(Ordering::Relaxed),
                     rx_packets: rx_packets.load(Ordering::Relaxed),
                     reordered_recovered: reordered_recovered.load(Ordering::Relaxed),
@@ -1314,6 +1409,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compute_total_remote_latency_ms_rounds_and_handles_zero_and_overflow() {
+        assert_eq!(compute_total_remote_latency_ms(0, 20), 0);
+        assert_eq!(compute_total_remote_latency_ms(2150, 12), 221);
+        assert_eq!(compute_total_remote_latency_ms(2154, 12), 221);
+        assert_eq!(compute_total_remote_latency_ms(2155, 13), 222);
+        assert_eq!(
+            compute_total_remote_latency_ms(u32::MAX, u32::MAX),
+            (u32::MAX / 10) + (u32::MAX / 2)
+        );
+    }
+
+    #[test]
+    fn encode_output_latency_tenths_ms_combines_hw_and_queued_frames() {
+        assert_eq!(encode_output_latency_tenths_ms(206.1, 480, 48_000), 2161);
+        assert_eq!(encode_output_latency_tenths_ms(0.0, 0, 48_000), 0);
+        assert_eq!(encode_output_latency_tenths_ms(-5.0, 240, 48_000), 50);
+        assert_eq!(encode_output_latency_tenths_ms(10.0, 480, 0), 100);
+        assert_eq!(encode_output_latency_tenths_ms(f64::NAN, 0, 48_000), 0);
+        assert_eq!(encode_output_latency_tenths_ms(f64::INFINITY, 0, 48_000), 0);
+    }
+
     #[tokio::test]
     async fn quic_loopback_adaptive_switches_profiles_and_reports_telemetry() {
         let peer_a = QuicPeer::bind("127.0.0.1:0".parse().unwrap(), PeerPinPolicy::AnyMlDsa65Rpk)
@@ -1345,6 +1462,7 @@ mod tests {
         let (peer_a, conn_a, ctrl_a) = accept_task.await.expect("accept task joined");
 
         let cancel_a = Arc::new(AtomicBool::new(false));
+        let remote_lat = Arc::new(AtomicU32::new(0));
         let stats_log = Arc::new(Mutex::new(Vec::<SessionStats>::new()));
         let cfg_a = LivePatchConfig {
             pin: None,
@@ -1357,6 +1475,7 @@ mod tests {
             virtual_mic: false,
             remote_audio_gain_tenths_db: 0,
             live_gain: None,
+            remote_latency_ms: Some(Arc::clone(&remote_lat)),
             dtx: false,
             fec: false,
             codec: AudioCodec::Pcm16,
@@ -1435,6 +1554,7 @@ mod tests {
             reordered_recovered: 0,
             fec_recovered: 0,
             plc_concealed: 0,
+            output_latency_tenths_ms: 2150,
         };
         peer_ctrl_out
             .send(&degraded)
@@ -1457,10 +1577,11 @@ mod tests {
             "expected Side A to switch live to ImaAdpcm + AUDIO_FLAG_HAS_FEC"
         );
 
-        // Wait for at least one 1 Hz SessionStats snapshot reflecting Wi-Fi FEC + RX telemetry.
+        // Wait for at least one 1 Hz SessionStats snapshot reflecting Wi-Fi FEC + RX telemetry + remote latency.
         let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(1400);
         let mut saw_wifi_stats = false;
         let mut saw_rx_telemetry = false;
+        let mut saw_remote_latency = false;
         while tokio::time::Instant::now() < wait_deadline {
             {
                 let guard = stats_log.lock().expect("stats lock");
@@ -1472,9 +1593,12 @@ mod tests {
                     {
                         saw_rx_telemetry = true;
                     }
+                    if st.remote_output_latency_ms == 221 {
+                        saw_remote_latency = true;
+                    }
                 }
             }
-            if saw_wifi_stats && saw_rx_telemetry {
+            if saw_wifi_stats && saw_rx_telemetry && saw_remote_latency {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1489,6 +1613,12 @@ mod tests {
             "expected SessionStats to report reordered_recovered >= 1, fec_recovered >= 1, plc_concealed >= 1; got {:?}",
             *stats_log.lock().expect("stats lock")
         );
+        assert_eq!(remote_lat.load(Ordering::Acquire), 221);
+        assert!(
+            saw_remote_latency,
+            "expected SessionStats to report remote_output_latency_ms == 221; got {:?}",
+            *stats_log.lock().expect("stats lock")
+        );
 
         // Verify Side A's 2 Hz feedback task actually transmits ControlMessage::LinkFeedback
         // back over the QUIC control stream with the observed RX recovery counters.
@@ -1501,8 +1631,10 @@ mod tests {
                     reordered_recovered,
                     fec_recovered,
                     plc_concealed,
+                    output_latency_tenths_ms,
                     ..
                 })) if reordered_recovered >= 1 && fec_recovered >= 1 && plc_concealed >= 1 => {
+                    assert_eq!(output_latency_tenths_ms, 0);
                     saw_peer_feedback = true;
                     break;
                 }
@@ -1524,6 +1656,7 @@ mod tests {
             reordered_recovered: 0,
             fec_recovered: 0,
             plc_concealed: 0,
+            output_latency_tenths_ms: 0,
         };
         peer_ctrl_out.send(&clean).await.expect("send clean 1");
         tokio::time::sleep(Duration::from_millis(80)).await;

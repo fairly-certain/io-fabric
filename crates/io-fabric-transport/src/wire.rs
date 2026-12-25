@@ -173,6 +173,10 @@ pub enum ControlMessage {
         reordered_recovered: u64,
         fec_recovered: u64,
         plc_concealed: u64,
+        /// Total remote playback latency (`hardware_output_latency_ms + ring_queued_ms`)
+        /// in tenths of a millisecond (e.g. `2350` = `235.0 ms`).
+        #[serde(default)]
+        output_latency_tenths_ms: u32,
     },
 }
 
@@ -286,10 +290,37 @@ mod tests {
             reordered_recovered: 7,
             fec_recovered: 3,
             plc_concealed: 2,
+            output_latency_tenths_ms: 2350,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"link_feedback\""));
         let decoded: ControlMessage = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn control_message_link_feedback_deserializes_legacy_json_with_default_latency() {
+        let legacy = r#"{
+            "type": "link_feedback",
+            "loss_pct_hundredths": 125,
+            "jitter_ms_tenths": 43,
+            "rtt_ms": 18,
+            "reordered_recovered": 7,
+            "fec_recovered": 3,
+            "plc_concealed": 2
+        }"#;
+        let decoded: ControlMessage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            decoded,
+            ControlMessage::LinkFeedback {
+                loss_pct_hundredths: 125,
+                jitter_ms_tenths: 43,
+                rtt_ms: 18,
+                reordered_recovered: 7,
+                fec_recovered: 3,
+                plc_concealed: 2,
+                output_latency_tenths_ms: 0,
+            }
+        );
     }
 }

@@ -416,6 +416,7 @@ async fn handle_inbound_quic(
         dtx_suppressed_frames: 0,
         active_profile: "LAN PCM".to_owned(),
         fec_enabled: false,
+        remote_output_latency_ms: 0,
         audio_queued_frames: 0,
         audio_underruns: 0,
         audio_overruns: 0,
@@ -438,6 +439,7 @@ async fn handle_inbound_quic(
         virtual_mic,
         remote_audio_gain_tenths_db: 0,
         live_gain: Some(live_gain.clone()),
+        remote_latency_ms: None,
         dtx: true,
         fec: false,
         adaptive: true,
@@ -463,6 +465,7 @@ async fn handle_inbound_quic(
                     let mut guard = st_c.lock().await;
                     if let Some(entry) = guard.peers.get_mut(&pid_c) {
                         entry.snapshot.rtt_ms = Some(stats.rtt_ms);
+                        entry.snapshot.remote_output_latency_ms = stats.remote_output_latency_ms;
                         entry.snapshot.tx_packets = stats.tx_packets;
                         entry.snapshot.rx_packets = stats.rx_packets;
                         entry.snapshot.reordered_recovered = stats.reordered_recovered;
@@ -530,6 +533,7 @@ fn install_supervised_peer_locked(
             "LAN PCM".to_owned()
         },
         fec_enabled: spec.fec,
+        remote_output_latency_ms: 0,
         audio_queued_frames: 0,
         audio_underruns: 0,
         audio_overruns: 0,
@@ -654,6 +658,7 @@ fn spawn_supervised_outbound(
                         virtual_mic: spec.virtual_mic,
                         remote_audio_gain_tenths_db: live_gain.get(),
                         live_gain: Some(live_gain.clone()),
+                        remote_latency_ms: None,
                         dtx: spec.dtx,
                         fec: spec.fec,
                         adaptive: spec.adaptive,
@@ -680,6 +685,8 @@ fn spawn_supervised_outbound(
                                 let mut guard = st_c.lock().await;
                                 if let Some(entry) = guard.peers.get_mut(&pid_c) {
                                     entry.snapshot.rtt_ms = Some(stats.rtt_ms);
+                                    entry.snapshot.remote_output_latency_ms =
+                                        stats.remote_output_latency_ms;
                                     entry.snapshot.tx_packets = stats.tx_packets;
                                     entry.snapshot.rx_packets = stats.rx_packets;
                                     entry.snapshot.reordered_recovered = stats.reordered_recovered;
@@ -1778,6 +1785,7 @@ mod tests {
                     dtx_suppressed_frames: 0,
                     active_profile: "LAN PCM".to_owned(),
                     fec_enabled: false,
+                    remote_output_latency_ms: 0,
                     remote_manifest: None,
                 },
                 live_gain: LiveGainControl::new(0),

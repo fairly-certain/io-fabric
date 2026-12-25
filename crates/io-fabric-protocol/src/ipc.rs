@@ -108,6 +108,10 @@ pub struct PeerLinkSnapshot {
     pub active_profile: String,
     #[serde(default)]
     pub fec_enabled: bool,
+    /// Estimated total remote audio output latency including one-way network transit in ms
+    /// (`remote_output_latency_ms + rtt_ms / 2`), or `0` when unknown/not playing.
+    #[serde(default)]
+    pub remote_output_latency_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_manifest: Option<CapabilityManifest>,
 }
@@ -232,6 +236,7 @@ mod tests {
         assert_eq!(snap.dtx_suppressed_frames, 0);
         assert_eq!(snap.active_profile, "");
         assert!(!snap.fec_enabled);
+        assert_eq!(snap.remote_output_latency_ms, 0);
     }
 
     #[test]
@@ -281,10 +286,12 @@ mod tests {
             dtx_suppressed_frames: 1420,
             active_profile: "Wi-Fi FEC".to_owned(),
             fec_enabled: true,
+            remote_output_latency_ms: 220,
             remote_manifest: None,
         };
         let snap_json = serde_json::to_string(&snap).unwrap();
         let snap_back: PeerLinkSnapshot = serde_json::from_str(&snap_json).unwrap();
         assert_eq!(snap_back, snap);
+        assert_eq!(snap_back.remote_output_latency_ms, 220);
     }
 }

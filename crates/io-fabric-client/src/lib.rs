@@ -376,6 +376,7 @@ impl FakeFabricClient {
                 dtx_suppressed_frames: 1420,
                 active_profile: "LAN PCM".to_owned(),
                 fec_enabled: false,
+                remote_output_latency_ms: 220,
                 remote_manifest: Some(mac_manifest),
             }],
             trusted_peers: vec![TrustedPeerRecord {
@@ -479,6 +480,7 @@ impl FabricClient for FakeFabricClient {
                         "LAN PCM".to_owned()
                     },
                     fec_enabled: spec.fec,
+                    remote_output_latency_ms: 0,
                     remote_manifest: None,
                 });
                 Ok(DaemonResponse::Ack {
@@ -535,6 +537,7 @@ mod tests {
         let st = client.status().unwrap();
         assert_eq!(st.peers.len(), 1);
         assert_eq!(st.peers[0].peer_id.as_str(), "mac");
+        assert_eq!(st.peers[0].remote_output_latency_ms, 220);
 
         let mac = PeerId::new("mac").unwrap();
         client.set_track_gain(mac.clone(), -60).unwrap();
