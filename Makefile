@@ -1,0 +1,52 @@
+CARGO ?= cargo
+CARGO_FLAGS ?= --locked
+
+# Release builds always unset Ohm's RUSTFLAGS/CARGO_BUILD_BUILD_DIR overrides so Cargo
+# reads .cargo/config.toml verbatim, even when invoked recursively or from an Ohm shell.
+DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
+# Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
+# pure local development goals. Stock Rust, empty goals, and release builds stay untouched.
+OHM_DEV_GOALS := check fmt fmt-check fmt-fix lint test discover sim
+ifeq ($(RUSTUP_TOOLCHAIN),ohm)
+ifneq ($(strip $(MAKECMDGOALS)),)
+ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
+export CARGO_BUILD_BUILD_DIR ?= $(HOME)/.cache/ohm-build-dir
+ifeq ($(shell uname -s)-$(shell uname -m),Linux-x86_64)
+export RUSTFLAGS :=
+endif
+endif
+endif
+endif
+
+.PHONY: check fmt fmt-check fmt-fix lint test discover sim release install
+
+check: fmt-check lint test
+
+fmt:
+	$(CARGO) fmt --all -- --check
+
+fmt-check: fmt
+
+fmt-fix:
+	$(CARGO) fmt --all
+
+lint:
+	$(CARGO) clippy $(CARGO_FLAGS) --all-targets -- -D warnings
+
+test:
+	$(CARGO) nextest run $(CARGO_FLAGS) --no-tests=fail
+	$(CARGO) test $(CARGO_FLAGS) --doc
+
+discover:
+	$(CARGO) run $(CARGO_FLAGS) --bin io-fabric -- discover
+
+sim:
+	$(CARGO) run $(CARGO_FLAGS) --bin io-fabric -- sim
+
+release:
+	$(DIST_CARGO_ENV) $(CARGO) build --release $(CARGO_FLAGS) --bin io-fabric
+
+install: release
+	mkdir -p "$(HOME)/.local/bin"
+	ln -sf "$(CURDIR)/target/release/io-fabric" "$(HOME)/.local/bin/io-fabric"
+	"$(HOME)/.local/bin/io-fabric" --version
