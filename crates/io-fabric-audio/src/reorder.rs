@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::codec::{AudioCodec, MAX_AUDIO_PACKET_PAYLOAD_LEN};
+use crate::codec::{AudioCodec, FLAG_DTX_SILENCE, MAX_AUDIO_PACKET_PAYLOAD_LEN};
 
 /// Default hold window before declaring a missing sequence number lost (milliseconds).
 pub const DEFAULT_REORDER_HOLD_MS: u64 = 25;
@@ -48,6 +48,8 @@ pub struct OrderedPacket<'a> {
     pub seq: u32,
     /// Wire audio codec identifier.
     pub codec: AudioCodec,
+    /// Full wire header flags (including `FLAG_DTX_SILENCE` and `FLAG_HAS_FEC`).
+    pub flags: u16,
     /// Whether the packet carried the DTX silence keepalive flag.
     pub is_dtx_silence: bool,
     /// Borrowed payload bytes (caller slice on in-order fast path, pre-allocated slot otherwise).
@@ -60,6 +62,7 @@ pub struct OrderedPacket<'a> {
 struct IncomingPacket<'a> {
     seq: u32,
     codec: AudioCodec,
+    flags: u16,
     is_dtx_silence: bool,
     payload: &'a [u8],
     was_reordered: bool,
@@ -70,6 +73,7 @@ struct ReorderSlot {
     occupied: bool,
     seq: u32,
     codec: AudioCodec,
+    flags: u16,
     is_dtx_silence: bool,
     arrived_ms: u64,
     was_reordered: bool,
@@ -82,6 +86,7 @@ impl ReorderSlot {
         occupied: false,
         seq: 0,
         codec: AudioCodec::Pcm16,
+        flags: 0,
         is_dtx_silence: false,
         arrived_ms: 0,
         was_reordered: false,
@@ -93,6 +98,7 @@ impl ReorderSlot {
         self.occupied = false;
         self.seq = 0;
         self.codec = AudioCodec::Pcm16;
+        self.flags = 0;
         self.is_dtx_silence = false;
         self.arrived_ms = 0;
         self.was_reordered = false;
@@ -200,6 +206,23 @@ impl ReorderBuffer {
         is_dtx_silence: bool,
         payload: &[u8],
         now_ms: u64,
+        on_packet: F,
+    ) where
+        F: FnMut(OrderedPacket<'_>),
+    {
+        let flags = if is_dtx_silence { FLAG_DTX_SILENCE } else { 0 };
+        self.push_and_drain_with_flags(seq, codec, flags, payload, now_ms, on_packet);
+    }
+
+    /// Ingest an arriving audio packet carrying full wire header `flags` (such as
+    /// `FLAG_DTX_SILENCE` and `FLAG_HAS_FEC`) and emit ready packets in sequence order.
+    pub fn push_and_drain_with_flags<F>(
+        &mut self,
+        seq: u32,
+        codec: AudioCodec,
+        flags: u16,
+        payload: &[u8],
+        now_ms: u64,
         mut on_packet: F,
     ) where
         F: FnMut(OrderedPacket<'_>),
@@ -207,6 +230,7 @@ impl ReorderBuffer {
         if payload.len() > MAX_AUDIO_PACKET_PAYLOAD_LEN {
             return;
         }
+        let is_dtx_silence = (flags & FLAG_DTX_SILENCE) != 0;
 
         let Some(mut expected) = self.next_expected else {
             self.next_expected = Some(seq.wrapping_add(1));
@@ -216,6 +240,7 @@ impl ReorderBuffer {
             on_packet(OrderedPacket {
                 seq,
                 codec,
+                flags,
                 is_dtx_silence,
                 payload,
                 skipped_before: 0,
@@ -242,6 +267,7 @@ impl ReorderBuffer {
         let pkt = IncomingPacket {
             seq,
             codec,
+            flags,
             is_dtx_silence,
             payload,
             was_reordered,
@@ -371,6 +397,7 @@ impl ReorderBuffer {
         on_packet(OrderedPacket {
             seq: pkt.seq,
             codec: pkt.codec,
+            flags: pkt.flags,
             is_dtx_silence: pkt.is_dtx_silence,
             payload: pkt.payload,
             skipped_before,
@@ -384,6 +411,7 @@ impl ReorderBuffer {
         slot.occupied = true;
         slot.seq = pkt.seq;
         slot.codec = pkt.codec;
+        slot.flags = pkt.flags;
         slot.is_dtx_silence = pkt.is_dtx_silence;
         slot.arrived_ms = arrived_ms;
         slot.was_reordered = pkt.was_reordered;
@@ -396,12 +424,13 @@ impl ReorderBuffer {
     where
         F: FnMut(OrderedPacket<'_>),
     {
-        let (seq, codec, is_dtx_silence, was_reordered, payload_len) = {
+        let (seq, codec, flags, is_dtx_silence, was_reordered, payload_len) = {
             let slot = &mut self.slots[idx];
             slot.occupied = false;
             (
                 slot.seq,
                 slot.codec,
+                slot.flags,
                 slot.is_dtx_silence,
                 slot.was_reordered,
                 slot.payload_len,
@@ -418,6 +447,7 @@ impl ReorderBuffer {
         on_packet(OrderedPacket {
             seq,
             codec,
+            flags,
             is_dtx_silence,
             payload: &self.slots[idx].payload[..payload_len],
             skipped_before,

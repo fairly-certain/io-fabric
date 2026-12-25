@@ -12,6 +12,8 @@ pub const AUDIO_MAGIC: [u8; 4] = *b"IOA1";
 pub const AUDIO_MAGIC_V2: [u8; 4] = *b"IOA2";
 /// Frame flag bit indicating a compact DTX silence keepalive packet (no audio payload).
 pub const AUDIO_FLAG_DTX_SILENCE: u16 = 0x0001;
+/// Frame flag bit indicating an in-band piggyback FEC trailer (`IOA2`).
+pub const AUDIO_FLAG_HAS_FEC: u16 = 0x0002;
 /// Fixed header size: `magic(4) + track_id(4) + seq(4) + sample_rate(4) + channels(1) + codec(1) + flags(2)`.
 pub const AUDIO_FRAME_HEADER_LEN: usize = 20;
 /// Maximum payload bytes per unreliable QUIC audio datagram (keeps total packet under 1200 B MTU).
@@ -63,10 +65,17 @@ impl AudioFrame {
         (self.flags & AUDIO_FLAG_DTX_SILENCE) != 0
     }
 
+    /// Whether this datagram carries an in-band piggyback FEC trailer (`IOA2`).
+    #[must_use]
+    pub const fn has_fec(&self) -> bool {
+        (self.flags & AUDIO_FLAG_HAS_FEC) != 0
+    }
+
     /// Encode this audio frame into a compact `Bytes` datagram.
     ///
-    /// Uses `IOA2` when carrying v2 extensions (`ImaAdpcm` or `AUDIO_FLAG_DTX_SILENCE`),
-    /// and remains 100% wire-compatible with `IOA1` for plain `PcmS16Le`/`Opus` packets.
+    /// Uses `IOA2` when carrying v2 extensions (`ImaAdpcm`, `AUDIO_FLAG_DTX_SILENCE`, or
+    /// `AUDIO_FLAG_HAS_FEC`), and remains 100% wire-compatible with `IOA1` for plain
+    /// `PcmS16Le`/`Opus` packets.
     pub fn encode(&self) -> Result<Bytes, TransportError> {
         if self.payload.len() > MAX_AUDIO_PAYLOAD_LEN {
             return Err(TransportError::Wire(format!(
@@ -75,7 +84,8 @@ impl AudioFrame {
                 MAX_AUDIO_PAYLOAD_LEN
             )));
         }
-        let magic = if self.codec == WireCodec::ImaAdpcm || self.is_dtx_silence() {
+        let magic = if self.codec == WireCodec::ImaAdpcm || self.is_dtx_silence() || self.has_fec()
+        {
             &AUDIO_MAGIC_V2
         } else {
             &AUDIO_MAGIC
@@ -223,5 +233,39 @@ mod tests {
         let dec_ka = AudioFrame::decode(&enc_ka).unwrap();
         assert!(dec_ka.is_dtx_silence());
         assert_eq!(dec_ka, keepalive);
+    }
+
+    #[test]
+    fn ioa2_has_fec_flag_uses_v2_magic_and_preserves_ioa1() {
+        let plain = AudioFrame {
+            track_id: 3,
+            seq: 10,
+            sample_rate_hz: 48_000,
+            channels: 1,
+            codec: WireCodec::PcmS16Le,
+            flags: 0,
+            payload: Bytes::from_static(&[1, 2, 3, 4]),
+        };
+        let enc_plain = plain.encode().unwrap();
+        assert_eq!(&enc_plain[0..4], &AUDIO_MAGIC);
+        let dec_plain = AudioFrame::decode(&enc_plain).unwrap();
+        assert!(!dec_plain.has_fec());
+        assert_eq!(dec_plain, plain);
+
+        let fec = AudioFrame {
+            track_id: 3,
+            seq: 11,
+            sample_rate_hz: 48_000,
+            channels: 1,
+            codec: WireCodec::PcmS16Le,
+            flags: AUDIO_FLAG_HAS_FEC,
+            payload: Bytes::from_static(&[4, 0, 1, 2, 3, 4, 2, 1, 0xAA, 0xBB]),
+        };
+        let enc_fec = fec.encode().unwrap();
+        assert_eq!(&enc_fec[0..4], &AUDIO_MAGIC_V2);
+        let dec_fec = AudioFrame::decode(&enc_fec).unwrap();
+        assert!(dec_fec.has_fec());
+        assert!(!dec_fec.is_dtx_silence());
+        assert_eq!(dec_fec, fec);
     }
 }
