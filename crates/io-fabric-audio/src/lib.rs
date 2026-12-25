@@ -16,7 +16,7 @@ pub mod macos;
 pub use mixer::{AudioMixer, tenths_db_to_linear};
 pub use ring::{
     AUDIO_DEADMAN_MS, DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ, DriftCompensatingRing,
-    RingStats,
+    PLAYBACK_DEADMAN_MS, RingStats,
 };
 pub use tone::ToneGenerator;
 

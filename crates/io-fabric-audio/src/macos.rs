@@ -1,15 +1,16 @@
 //! Native macOS `CoreAudio` capture & playback backend built on `cpal` (`#![forbid(unsafe_code)]`).
 //!
-//! Selects any named input or output device by substring (for example `"MacBook Pro Microphone"`,
-//! `"OBSBOT"`, or `"FreeBuds"`) or falls back to the system default device, resampling cleanly
-//! to/from 48 kHz S16LE PCM frames so Bluetooth headsets can stay in A2DP stereo while a separate
-//! 48 kHz microphone feeds Linux.
+//! Playback pulls directly from [`DriftCompensatingRing`] inside the real-time `CoreAudio`
+//! callback, eliminating intermediate timer jitter and handling continuous 48 kHz -> 44.1 kHz
+//! Bluetooth A2DP resampling plus crystal clock-drift compensation in a single phase accumulator.
 
 use crate::AudioError;
+use crate::mixer::tenths_db_to_linear;
+use crate::ring::{DriftCompensatingRing, PLAYBACK_DEADMAN_MS, RingStats};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// Live macOS `CoreAudio` microphone capture streaming 48 kHz mono S16LE chunks.
@@ -128,12 +129,11 @@ impl MacAudioCapture {
     }
 }
 
-/// Live macOS `CoreAudio` stereo output playback fed by 48 kHz stereo S16LE PCM frames.
+/// Live macOS `CoreAudio` output pulling directly from a continuous-phase [`DriftCompensatingRing`].
 pub struct MacAudioPlayback {
     _stream: Stream,
-    queue: Arc<Mutex<VecDeque<f32>>>,
+    ring: Arc<Mutex<DriftCompensatingRing>>,
     device_name: String,
-    target_rate_hz: u32,
     out_rate_hz: u32,
 }
 
@@ -147,8 +147,13 @@ impl std::fmt::Debug for MacAudioPlayback {
 }
 
 impl MacAudioPlayback {
-    /// Open `CoreAudio` playback on the device matching `device_filter` (e.g. `"FreeBuds"`) or default output.
-    pub fn start(device_filter: Option<&str>, target_rate_hz: u32) -> Result<Self, AudioError> {
+    /// Open `CoreAudio` stereo playback driven directly by the hardware output clock.
+    pub fn start(
+        device_filter: Option<&str>,
+        in_sample_rate_hz: u32,
+        gain_tenths_db: i16,
+        epoch_start: Instant,
+    ) -> Result<Self, AudioError> {
         let host = cpal::default_host();
         let device = select_output_device(&host, device_filter)?;
         let device_name = device_display_name(&device, "unknown-output");
@@ -159,10 +164,17 @@ impl MacAudioPlayback {
         let out_rate_hz = supported.sample_rate();
         let out_channels = usize::from(supported.channels()).max(1);
         let config: StreamConfig = supported.config();
-        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
-            out_rate_hz as usize / 5 * out_channels,
+        let gain = tenths_db_to_linear(gain_tenths_db);
+
+        let ring = Arc::new(Mutex::new(DriftCompensatingRing::with_resample(
+            in_sample_rate_hz,
+            out_rate_hz,
+            2,
+            35,
+            140,
+            PLAYBACK_DEADMAN_MS,
         )));
-        let q_cb = Arc::clone(&queue);
+        let ring_cb = Arc::clone(&ring);
         let err_fn = |err| eprintln!("macOS CoreAudio output error: {err}");
 
         let stream = match supported.sample_format() {
@@ -170,12 +182,22 @@ impl MacAudioPlayback {
                 .build_output_stream(
                     config,
                     move |data: &mut [f32], _| {
-                        let Ok(mut q) = q_cb.lock() else {
+                        let now_ms = epoch_start.elapsed().as_millis() as u64;
+                        let Ok(mut r) = ring_cb.try_lock() else {
                             data.fill(0.0);
                             return;
                         };
-                        for sample in data.iter_mut() {
-                            *sample = q.pop_front().unwrap_or(0.0);
+                        if out_channels == 2 {
+                            r.pull_f32_scaled(data, gain, now_ms);
+                        } else {
+                            let frames = data.len() / out_channels;
+                            let mut stereo = vec![0.0_f32; frames * 2];
+                            r.pull_f32_scaled(&mut stereo, gain, now_ms);
+                            for f in 0..frames {
+                                for ch in 0..out_channels {
+                                    data[f * out_channels + ch] = stereo[f * 2 + (ch % 2)];
+                                }
+                            }
                         }
                     },
                     err_fn,
@@ -186,13 +208,22 @@ impl MacAudioPlayback {
                 .build_output_stream(
                     config,
                     move |data: &mut [i16], _| {
-                        let Ok(mut q) = q_cb.lock() else {
+                        let now_ms = epoch_start.elapsed().as_millis() as u64;
+                        let Ok(mut r) = ring_cb.try_lock() else {
                             data.fill(0);
                             return;
                         };
-                        for sample in data.iter_mut() {
-                            let f = q.pop_front().unwrap_or(0.0);
-                            *sample = (f * 32_767.0).clamp(-32_768.0, 32_767.0) as i16;
+                        let frames = data.len() / out_channels;
+                        let mut stereo = vec![0.0_f32; frames * 2];
+                        r.pull_f32_scaled(&mut stereo, gain, now_ms);
+                        for f in 0..frames {
+                            for ch in 0..out_channels {
+                                let s = stereo[f * 2 + (ch % 2)];
+                                data[f * out_channels + ch] = (s * 32_767.0)
+                                    .round()
+                                    .clamp(f32::from(i16::MIN), f32::from(i16::MAX))
+                                    as i16;
+                            }
                         }
                     },
                     err_fn,
@@ -211,9 +242,8 @@ impl MacAudioPlayback {
 
         Ok(Self {
             _stream: stream,
-            queue,
+            ring,
             device_name,
-            target_rate_hz,
             out_rate_hz,
         })
     }
@@ -224,42 +254,32 @@ impl MacAudioPlayback {
         &self.device_name
     }
 
-    /// Enqueue interleaved stereo S16LE samples at `target_rate_hz`, resampling cleanly
-    /// if the Bluetooth headset runs at 44.1 kHz (such as `FreeBuds` 7i A2DP).
-    pub fn push_stereo_s16(&self, samples: &[i16]) {
-        let in_frames = samples.len() / 2;
-        if in_frames == 0 {
-            return;
+    /// Output sample rate reported by `CoreAudio` (for example 44,100 Hz on Bluetooth A2DP).
+    #[must_use]
+    pub const fn output_sample_rate_hz(&self) -> u32 {
+        self.out_rate_hz
+    }
+
+    /// Push one sequenced incoming 48 kHz stereo S16LE packet directly into the playback ring.
+    pub fn push_sequenced_packet(&self, seq: u32, payload: &[u8], now_ms: u64) {
+        if let Ok(mut r) = self.ring.lock() {
+            r.push_sequenced_s16le_bytes(seq, payload, now_ms);
         }
-        let Ok(mut q) = self.queue.lock() else {
-            return;
-        };
-        // Bound queue to ~80 ms so output latency never grows unbounded.
-        let max_samples = (self.out_rate_hz as usize * 80 / 1_000) * 2;
-        if q.len() > max_samples {
-            let drain = q.len() - max_samples;
-            q.drain(..drain);
+    }
+
+    /// Immediately zero and lock the playback ring on session stop/revocation.
+    pub fn revoke(&self) {
+        if let Ok(mut r) = self.ring.lock() {
+            r.revoke();
         }
-        if self.out_rate_hz == self.target_rate_hz {
-            for &s in samples {
-                q.push_back(f32::from(s) / 32_768.0);
-            }
-        } else {
-            let out_frames = ((in_frames as u64 * u64::from(self.out_rate_hz))
-                / u64::from(self.target_rate_hz)) as usize;
-            let step = in_frames as f64 / out_frames.max(1) as f64;
-            for i in 0..out_frames {
-                let pos = i as f64 * step;
-                let idx = (pos as usize).min(in_frames - 1);
-                let next = (idx + 1).min(in_frames - 1);
-                let alpha = (pos - idx as f64) as f32;
-                for ch in 0..2 {
-                    let s0 = f32::from(samples[idx * 2 + ch]) / 32_768.0;
-                    let s1 = f32::from(samples[next * 2 + ch]) / 32_768.0;
-                    q.push_back(s0 + (s1 - s0) * alpha);
-                }
-            }
-        }
+    }
+
+    /// Snapshot live ring health counters.
+    #[must_use]
+    pub fn stats(&self) -> RingStats {
+        self.ring
+            .lock()
+            .map_or_else(|_| RingStats::default(), |r| r.stats())
     }
 }
 

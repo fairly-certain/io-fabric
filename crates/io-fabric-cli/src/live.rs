@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
-    AUDIO_DEADMAN_MS, AudioMixer, DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ,
-    DriftCompensatingRing, ToneGenerator,
+    AUDIO_DEADMAN_MS, DEFAULT_FRAME_SAMPLES, DEFAULT_SAMPLE_RATE_HZ, DriftCompensatingRing,
+    PLAYBACK_DEADMAN_MS, RingStats, ToneGenerator,
 };
 use io_fabric_transport::{
     AudioFrame, ControlMessage, FabricConnection, NodeFingerprint, PeerPinPolicy, QuicPeer,
@@ -156,36 +156,73 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
     let stereo_ring = Arc::new(Mutex::new(DriftCompensatingRing::new(
         DEFAULT_SAMPLE_RATE_HZ,
         2,
-        15,
-        80,
-        AUDIO_DEADMAN_MS,
+        35,
+        140,
+        PLAYBACK_DEADMAN_MS,
     )));
     let mic_ring = Arc::new(Mutex::new(DriftCompensatingRing::new(
         DEFAULT_SAMPLE_RATE_HZ,
         1,
-        15,
-        80,
+        25,
+        100,
         AUDIO_DEADMAN_MS,
     )));
 
+    #[cfg(target_os = "macos")]
+    let mac_playback = if cfg.play_remote_audio {
+        let pb = io_fabric_audio::macos::MacAudioPlayback::start(
+            cfg.out_device.as_deref(),
+            DEFAULT_SAMPLE_RATE_HZ,
+            cfg.remote_audio_gain_tenths_db,
+            start,
+        )
+        .map_err(|e| format!("failed to open macOS CoreAudio output: {e}"))?;
+        println!(
+            "Playing remote audio to macOS output: {} ({} Hz direct CoreAudio ASRC)",
+            pb.device_name(),
+            pb.output_sample_rate_hz()
+        );
+        Some(Arc::new(pb))
+    } else {
+        None
+    };
+
     let mut tasks = Vec::new();
 
-    // 1. Incoming QUIC datagram demuxer (routes stereo track 1 & mic track 2 into their rings).
+    // 1. Start local OS receivers first so virtual devices are warm before datagrams pump.
+    spawn_platform_receivers(&cfg, start, &running, &stereo_ring, &mic_ring, &mut tasks).await?;
+
+    // 2. Incoming QUIC datagram demuxer (sequenced push -> continuous ASRC rings).
     {
         let conn_rx = conn.clone();
         let running_rx = Arc::clone(&running);
         let rx_count = Arc::clone(&rx_packets);
         let s_ring = Arc::clone(&stereo_ring);
         let m_ring = Arc::clone(&mic_ring);
+        #[cfg(target_os = "macos")]
+        let mac_pb = mac_playback.clone();
         tasks.push(tokio::spawn(async move {
             while running_rx.load(Ordering::Acquire) {
                 if let Ok(frame) = conn_rx.recv_audio_frame().await {
                     rx_count.fetch_add(1, Ordering::Relaxed);
                     let now_ms = start.elapsed().as_millis() as u64;
                     if frame.track_id == TRACK_SYSTEM_AUDIO {
-                        s_ring.lock().await.push_s16le_bytes(&frame.payload, now_ms);
+                        #[cfg(target_os = "macos")]
+                        if let Some(pb) = &mac_pb {
+                            pb.push_sequenced_packet(frame.seq, &frame.payload, now_ms);
+                            continue;
+                        }
+                        s_ring.lock().await.push_sequenced_s16le_bytes(
+                            frame.seq,
+                            &frame.payload,
+                            now_ms,
+                        );
                     } else if frame.track_id == TRACK_MIC_UPLINK {
-                        m_ring.lock().await.push_s16le_bytes(&frame.payload, now_ms);
+                        m_ring.lock().await.push_sequenced_s16le_bytes(
+                            frame.seq,
+                            &frame.payload,
+                            now_ms,
+                        );
                     }
                 } else {
                     running_rx.store(false, Ordering::Release);
@@ -195,7 +232,7 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
         }));
     }
 
-    // 2. Outgoing audio sender (system audio monitor, physical mic, or test tone).
+    // 3. Outgoing audio sender (system audio monitor, physical mic, or test tone).
     if cfg.test_tone {
         let conn_tx = conn.clone();
         let running_tx = Arc::clone(&running);
@@ -234,9 +271,6 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
         spawn_platform_senders(&conn, &cfg, &running, &tx_packets, &mut tasks)?;
     }
 
-    // 3. Incoming playback and/or virtual microphone output workers.
-    spawn_platform_receivers(&cfg, start, &running, &stereo_ring, &mic_ring, &mut tasks).await?;
-
     // 4. Stats reporter + TTL / Ctrl-C wait.
     let deadline = if cfg.ttl_secs > 0 {
         Some(Duration::from_secs(cfg.ttl_secs))
@@ -260,16 +294,32 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
                     println!("Lease TTL ({}s) elapsed; revoking hardware cleanly.", cfg.ttl_secs);
                     break;
                 }
-                let s_stats = stereo_ring.lock().await.stats();
+                let s_stats: RingStats = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some(pb) = &mac_playback {
+                            pb.stats()
+                        } else {
+                            stereo_ring.lock().await.stats()
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        stereo_ring.lock().await.stats()
+                    }
+                };
                 let m_stats = mic_ring.lock().await.stats();
                 println!(
-                    "live | rtt={:?} | tx={} pkts | rx={} pkts | audio_q={}f (deadman={}) | mic_q={}f (deadman={})",
+                    "live | rtt={:?} | tx={} pkts | rx={} pkts | audio_q={}f (ur={} ov={} dm={}) | mic_q={}f (ur={} dm={})",
                     conn.rtt(),
                     tx_packets.load(Ordering::Relaxed),
                     rx_packets.load(Ordering::Relaxed),
                     s_stats.queued_frames,
+                    s_stats.underruns,
+                    s_stats.overruns,
                     s_stats.deadman_silenced,
                     m_stats.queued_frames,
+                    m_stats.underruns,
                     m_stats.deadman_silenced,
                 );
             }
@@ -277,6 +327,10 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
     }
 
     running.store(false, Ordering::Release);
+    #[cfg(target_os = "macos")]
+    if let Some(pb) = &mac_playback {
+        pb.revoke();
+    }
     stereo_ring.lock().await.revoke();
     mic_ring.lock().await.revoke();
     conn.close(b"lease_revoked");
@@ -436,6 +490,7 @@ async fn spawn_platform_receivers(
     mic_ring: &Arc<Mutex<DriftCompensatingRing>>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
+    use io_fabric_audio::AudioMixer;
     use io_fabric_audio::linux::{LinuxAudioPlayback, LinuxVirtualMic};
 
     if cfg.play_remote_audio {
@@ -508,39 +563,12 @@ async fn spawn_platform_receivers(
 #[allow(clippy::unused_async)]
 async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
-    start: Instant,
-    running: &Arc<AtomicBool>,
-    stereo_ring: &Arc<Mutex<DriftCompensatingRing>>,
+    _start: Instant,
+    _running: &Arc<AtomicBool>,
+    _stereo_ring: &Arc<Mutex<DriftCompensatingRing>>,
     _mic_ring: &Arc<Mutex<DriftCompensatingRing>>,
-    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    _tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
-    use io_fabric_audio::macos::MacAudioPlayback;
-
-    if cfg.play_remote_audio {
-        let playback = MacAudioPlayback::start(cfg.out_device.as_deref(), DEFAULT_SAMPLE_RATE_HZ)
-            .map_err(|e| format!("failed to open macOS CoreAudio output: {e}"))?;
-        println!(
-            "Playing remote audio to macOS output: {}",
-            playback.device_name()
-        );
-        let ring = Arc::clone(stereo_ring);
-        let running_p = Arc::clone(running);
-        let gain_db = cfg.remote_audio_gain_tenths_db;
-        tasks.push(tokio::spawn(async move {
-            let mut mixer = AudioMixer::default();
-            mixer.set_track_gain(TRACK_SYSTEM_AUDIO, gain_db);
-            let mut raw = vec![0i16; DEFAULT_FRAME_SAMPLES * 2];
-            let mut out_pcm = vec![0i16; DEFAULT_FRAME_SAMPLES * 2];
-            let mut ticker = tokio::time::interval(Duration::from_millis(5));
-            while running_p.load(Ordering::Acquire) {
-                ticker.tick().await;
-                let now_ms = start.elapsed().as_millis() as u64;
-                ring.lock().await.pull_frames(&mut raw, now_ms);
-                mixer.mix_into(&[(TRACK_SYSTEM_AUDIO, &raw)], &mut out_pcm);
-                playback.push_stereo_s16(&out_pcm);
-            }
-        }));
-    }
     if cfg.virtual_mic {
         println!(
             "Note: macOS virtual mic requires installing the CoreAudio HAL driver (PluggedInAudio.driver)."
