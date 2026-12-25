@@ -1,8 +1,8 @@
 //! Real-time audio DSP (drift-compensating ASRC ring buffer, 40 ms privacy deadman,
 //! N-track mixer) and OS audio backends (Linux `PipeWire` zero-root virtual mic/capture/playback,
-//! macOS native `CoreAudio` via `cpal`).
+//! macOS native `CoreAudio` via `cpal` + macOS 14.2+ `CoreAudio` Process Tap system-audio capture).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod mixer;
 pub mod ring;
@@ -12,6 +12,8 @@ pub mod tone;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_capture;
 
 pub use mixer::{AudioMixer, tenths_db_to_linear};
 pub use ring::{
