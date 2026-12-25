@@ -102,6 +102,14 @@ struct LiveAudioArgs {
     /// Enable 1-packet in-band piggyback IMA-ADPCM FEC for single-packet loss recovery.
     #[arg(long, default_value_t = false)]
     fec: bool,
+    /// Enable closed-loop 2 Hz adaptive FEC/codec profile switching from peer telemetry.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_value_t = true,
+        default_missing_value = "true"
+    )]
+    adaptive: bool,
     /// Wire audio codec (`pcm` for zero-codec LAN fast path, `adpcm` for 4:1 compact mode).
     #[arg(long, value_enum, default_value_t = CliAudioCodec::Pcm)]
     codec: CliAudioCodec,
@@ -128,6 +136,8 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             live_gain: None,
             dtx: a.dtx,
             fec: a.fec,
+            adaptive: a.adaptive,
+            adaptive_config: None,
             codec: a.codec.into(),
             test_tone: a.test_tone,
             ttl_secs: a.ttl_secs,
@@ -339,8 +349,19 @@ async fn run(cli: Cli) -> Result<(), String> {
                 println!("  Live links:  {}", status.peers.len());
                 for p in &status.peers {
                     println!(
-                        "    - {} ({}) {:?} rtt={:?}ms tx={} rx={}",
-                        p.peer_id, p.remote_addr, p.state, p.rtt_ms, p.tx_packets, p.rx_packets
+                        "    - {} ({}) {:?} rtt={:?}ms profile={} fec={} tx={} rx={} reord={} fec_rec={} plc={} dtx_sup={}",
+                        p.peer_id,
+                        p.remote_addr,
+                        p.state,
+                        p.rtt_ms,
+                        p.active_profile,
+                        p.fec_enabled,
+                        p.tx_packets,
+                        p.rx_packets,
+                        p.reordered_recovered,
+                        p.fec_recovered,
+                        p.plc_concealed,
+                        p.dtx_suppressed_frames,
                     );
                 }
             }
@@ -551,6 +572,8 @@ fn build_connect_link_spec(
         virtual_mic: audio.virtual_mic || (bidirectional && os == OsKind::Linux),
         gain_tenths_db: audio.gain_tenths_db,
         dtx: audio.dtx,
+        fec: audio.fec,
+        adaptive: audio.adaptive,
         codec: Some(audio.codec.into()),
     }
 }
@@ -969,5 +992,89 @@ mod tests {
         assert!(mac_explicit_vmic.play_remote_audio);
         assert!(mac_explicit_vmic.send_mic);
         assert!(mac_explicit_vmic.virtual_mic);
+    }
+
+    #[test]
+    fn cli_adaptive_flag_defaults_true_and_accepts_false_across_subcommands() {
+        let extract_adaptive = |args: &[&str]| -> bool {
+            let cli = Cli::try_parse_from(args).expect("parse cli");
+            match cli.command {
+                Command::Serve { audio, .. }
+                | Command::Patch { audio, .. }
+                | Command::Connect { audio, .. } => audio.adaptive,
+                other => panic!("expected Serve/Patch/Connect, got {other:?}"),
+            }
+        };
+
+        assert!(extract_adaptive(&["io-fabric", "serve"]));
+        assert!(!extract_adaptive(&[
+            "io-fabric",
+            "serve",
+            "--adaptive=false"
+        ]));
+
+        assert!(extract_adaptive(&[
+            "io-fabric",
+            "patch",
+            "--connect",
+            "127.0.0.1:45454"
+        ]));
+        assert!(!extract_adaptive(&[
+            "io-fabric",
+            "patch",
+            "--connect",
+            "127.0.0.1:45454",
+            "--adaptive=false"
+        ]));
+
+        assert!(extract_adaptive(&[
+            "io-fabric",
+            "connect",
+            "--peer",
+            "mac",
+            "--addr",
+            "10.0.0.2:45454"
+        ]));
+        assert!(!extract_adaptive(&[
+            "io-fabric",
+            "connect",
+            "--peer",
+            "mac",
+            "--addr",
+            "10.0.0.2:45454",
+            "--adaptive=false"
+        ]));
+
+        let cli = Cli::try_parse_from([
+            "io-fabric",
+            "connect",
+            "--peer",
+            "mac",
+            "--addr",
+            "10.0.0.2:45454",
+            "--fec",
+            "--adaptive=false",
+        ])
+        .expect("parse connect fec/adaptive");
+        match cli.command {
+            Command::Connect {
+                peer,
+                addr,
+                bidirectional,
+                audio,
+                ..
+            } => {
+                let spec = build_connect_link_spec(
+                    PeerId::new(peer).expect("peer id"),
+                    addr,
+                    audio,
+                    bidirectional,
+                    OsKind::Linux,
+                );
+                assert!(spec.fec);
+                assert!(!spec.adaptive);
+            }
+            other => panic!("expected Command::Connect, got {other:?}"),
+        }
     }
 }

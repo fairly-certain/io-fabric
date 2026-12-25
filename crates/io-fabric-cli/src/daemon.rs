@@ -325,6 +325,12 @@ async fn handle_inbound_quic(
         rtt_ms: Some(conn.rtt().as_millis() as u32),
         tx_packets: 0,
         rx_packets: 0,
+        reordered_recovered: 0,
+        fec_recovered: 0,
+        plc_concealed: 0,
+        dtx_suppressed_frames: 0,
+        active_profile: "LAN PCM".to_owned(),
+        fec_enabled: false,
         audio_queued_frames: 0,
         audio_underruns: 0,
         audio_overruns: 0,
@@ -349,6 +355,8 @@ async fn handle_inbound_quic(
         live_gain: Some(live_gain.clone()),
         dtx: true,
         fec: false,
+        adaptive: true,
+        adaptive_config: None,
         codec: WireAudioCodec::Pcm16,
         test_tone: false,
         ttl_secs: 0,
@@ -358,25 +366,39 @@ async fn handle_inbound_quic(
     let st_update = Arc::clone(&state);
     let pid_update = peer_id.clone();
     let task = tokio::spawn(async move {
-        let _ = run_connected_session(conn, cfg, Some(cancel_session), move |stats| {
-            let st_c = Arc::clone(&st_update);
-            let pid_c = pid_update.clone();
-            tokio::spawn(async move {
-                let mut guard = st_c.lock().await;
-                if let Some(entry) = guard.peers.get_mut(&pid_c) {
-                    entry.snapshot.rtt_ms = Some(stats.rtt_ms);
-                    entry.snapshot.tx_packets = stats.tx_packets;
-                    entry.snapshot.rx_packets = stats.rx_packets;
-                    entry.snapshot.audio_queued_frames = stats.audio.queued_frames;
-                    entry.snapshot.audio_underruns = stats.audio.underruns;
-                    entry.snapshot.audio_overruns = stats.audio.overruns;
-                    entry.snapshot.audio_deadman = stats.audio.deadman_silenced;
-                    entry.snapshot.mic_queued_frames = stats.mic.queued_frames;
-                    entry.snapshot.mic_underruns = stats.mic.underruns;
-                    entry.snapshot.mic_deadman = stats.mic.deadman_silenced;
-                }
-            });
-        })
+        let _ = run_connected_session(
+            conn,
+            cfg,
+            Some((ctrl_tx, ctrl_rx)),
+            Some(cancel_session),
+            move |stats| {
+                let st_c = Arc::clone(&st_update);
+                let pid_c = pid_update.clone();
+                tokio::spawn(async move {
+                    let mut guard = st_c.lock().await;
+                    if let Some(entry) = guard.peers.get_mut(&pid_c) {
+                        entry.snapshot.rtt_ms = Some(stats.rtt_ms);
+                        entry.snapshot.tx_packets = stats.tx_packets;
+                        entry.snapshot.rx_packets = stats.rx_packets;
+                        entry.snapshot.reordered_recovered = stats.reordered_recovered;
+                        entry.snapshot.fec_recovered = stats.fec_recovered;
+                        entry.snapshot.plc_concealed = stats.plc_concealed;
+                        entry.snapshot.dtx_suppressed_frames = stats.dtx_suppressed_frames;
+                        stats
+                            .active_profile
+                            .clone_into(&mut entry.snapshot.active_profile);
+                        entry.snapshot.fec_enabled = stats.fec_enabled;
+                        entry.snapshot.audio_queued_frames = stats.audio.queued_frames;
+                        entry.snapshot.audio_underruns = stats.audio.underruns;
+                        entry.snapshot.audio_overruns = stats.audio.overruns;
+                        entry.snapshot.audio_deadman = stats.audio.deadman_silenced;
+                        entry.snapshot.mic_queued_frames = stats.mic.queued_frames;
+                        entry.snapshot.mic_underruns = stats.mic.underruns;
+                        entry.snapshot.mic_deadman = stats.mic.deadman_silenced;
+                    }
+                });
+            },
+        )
         .await;
     });
 
@@ -412,6 +434,16 @@ fn install_supervised_peer_locked(
         rtt_ms: None,
         tx_packets: 0,
         rx_packets: 0,
+        reordered_recovered: 0,
+        fec_recovered: 0,
+        plc_concealed: 0,
+        dtx_suppressed_frames: 0,
+        active_profile: if spec.fec {
+            "Wi-Fi FEC".to_owned()
+        } else {
+            "LAN PCM".to_owned()
+        },
+        fec_enabled: spec.fec,
         audio_queued_frames: 0,
         audio_underruns: 0,
         audio_overruns: 0,
@@ -497,16 +529,17 @@ fn spawn_supervised_outbound(
                 Ok(conn) => {
                     attempt = 0;
                     let remote_fp = conn.peer_fingerprint().to_hex();
-                    let remote_manifest =
+                    let (ctrl, remote_manifest) =
                         if let Ok((mut tx, mut rx)) = conn.open_control_stream().await {
                             let local_m = state.lock().await.local_manifest.clone();
                             let _ = tx.send(&ControlMessage::Hello { manifest: local_m }).await;
-                            match rx.recv().await {
+                            let manifest = match rx.recv().await {
                                 Ok(ControlMessage::Hello { manifest }) => Some(manifest),
                                 _ => None,
-                            }
+                            };
+                            (Some((tx, rx)), manifest)
                         } else {
-                            None
+                            (None, None)
                         };
 
                     {
@@ -534,7 +567,9 @@ fn spawn_supervised_outbound(
                         remote_audio_gain_tenths_db: live_gain.get(),
                         live_gain: Some(live_gain.clone()),
                         dtx: spec.dtx,
-                        fec: false,
+                        fec: spec.fec,
+                        adaptive: spec.adaptive,
+                        adaptive_config: None,
                         codec: match spec.codec {
                             Some(AudioCodec::ImaAdpcm) => WireAudioCodec::ImaAdpcm,
                             _ => WireAudioCodec::Pcm16,
@@ -548,6 +583,7 @@ fn spawn_supervised_outbound(
                     let _ = run_connected_session(
                         conn,
                         live_cfg,
+                        ctrl,
                         Some(Arc::clone(&cancel)),
                         move |stats| {
                             let st_c = Arc::clone(&st_u);
@@ -558,6 +594,15 @@ fn spawn_supervised_outbound(
                                     entry.snapshot.rtt_ms = Some(stats.rtt_ms);
                                     entry.snapshot.tx_packets = stats.tx_packets;
                                     entry.snapshot.rx_packets = stats.rx_packets;
+                                    entry.snapshot.reordered_recovered = stats.reordered_recovered;
+                                    entry.snapshot.fec_recovered = stats.fec_recovered;
+                                    entry.snapshot.plc_concealed = stats.plc_concealed;
+                                    entry.snapshot.dtx_suppressed_frames =
+                                        stats.dtx_suppressed_frames;
+                                    stats
+                                        .active_profile
+                                        .clone_into(&mut entry.snapshot.active_profile);
+                                    entry.snapshot.fec_enabled = stats.fec_enabled;
                                     entry.snapshot.audio_queued_frames = stats.audio.queued_frames;
                                     entry.snapshot.audio_underruns = stats.audio.underruns;
                                     entry.snapshot.audio_overruns = stats.audio.overruns;
@@ -1163,6 +1208,8 @@ mod tests {
             virtual_mic: true,
             gain_tenths_db: 0,
             dtx: true,
+            fec: false,
+            adaptive: true,
             codec: Some(AudioCodec::PcmS16Le),
         };
 
@@ -1252,6 +1299,8 @@ mod tests {
             virtual_mic: false,
             gain_tenths_db,
             dtx: true,
+            fec: false,
+            adaptive: true,
             codec: Some(AudioCodec::PcmS16Le),
         }
     }
