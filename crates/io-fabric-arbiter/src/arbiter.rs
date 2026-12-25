@@ -128,6 +128,11 @@ impl LeaseArbiter {
         &self.focus
     }
 
+    /// Register a peer in the spatial focus graph before its capability manifest arrives.
+    pub fn register_peer(&mut self, peer_id: PeerId) {
+        self.focus.add_peer(peer_id);
+    }
+
     /// Register or refresh a peer's capability manifest.
     pub fn register_manifest(&mut self, manifest: CapabilityManifest) {
         self.focus.add_peer(manifest.peer_id.clone());

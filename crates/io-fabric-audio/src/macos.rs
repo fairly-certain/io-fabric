@@ -14,7 +14,8 @@ use crate::rt::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Live macOS `CoreAudio` microphone capture streaming 48 kHz mono S16LE chunks.
@@ -108,6 +109,7 @@ pub struct MacAudioPlayback {
     _stream: Stream,
     input: Mutex<LockFreeAudioInput>,
     control: LockFreeAudioControl,
+    gain_bits: Arc<AtomicU32>,
     device_name: String,
     out_rate_hz: u32,
 }
@@ -139,7 +141,9 @@ impl MacAudioPlayback {
         let out_rate_hz = supported.sample_rate();
         let out_channels = usize::from(supported.channels()).max(1);
         let config: StreamConfig = supported.config();
-        let gain = tenths_db_to_linear(gain_tenths_db);
+        let gain_bits = Arc::new(AtomicU32::new(
+            tenths_db_to_linear(gain_tenths_db).to_bits(),
+        ));
 
         let (audio_in, mut audio_out) = lock_free_audio_pair(
             in_sample_rate_hz,
@@ -152,28 +156,36 @@ impl MacAudioPlayback {
         let err_fn = |err| eprintln!("macOS CoreAudio output error: {err}");
 
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => device
-                .build_output_stream(
-                    config,
-                    move |data: &mut [f32], _| {
-                        let now_ms = epoch_start.elapsed().as_millis() as u64;
-                        audio_out.pull_f32_into_channels(data, out_channels, gain, now_ms);
-                    },
-                    err_fn,
-                    None,
-                )
-                .map_err(|e| AudioError::Backend(format!("build f32 output stream: {e}")))?,
-            SampleFormat::I16 => device
-                .build_output_stream(
-                    config,
-                    move |data: &mut [i16], _| {
-                        let now_ms = epoch_start.elapsed().as_millis() as u64;
-                        audio_out.pull_i16_into_channels(data, out_channels, gain, now_ms);
-                    },
-                    err_fn,
-                    None,
-                )
-                .map_err(|e| AudioError::Backend(format!("build i16 output stream: {e}")))?,
+            SampleFormat::F32 => {
+                let gain_bits = Arc::clone(&gain_bits);
+                device
+                    .build_output_stream(
+                        config,
+                        move |data: &mut [f32], _| {
+                            let now_ms = epoch_start.elapsed().as_millis() as u64;
+                            let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
+                            audio_out.pull_f32_into_channels(data, out_channels, gain, now_ms);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| AudioError::Backend(format!("build f32 output stream: {e}")))?
+            }
+            SampleFormat::I16 => {
+                let gain_bits = Arc::clone(&gain_bits);
+                device
+                    .build_output_stream(
+                        config,
+                        move |data: &mut [i16], _| {
+                            let now_ms = epoch_start.elapsed().as_millis() as u64;
+                            let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed));
+                            audio_out.pull_i16_into_channels(data, out_channels, gain, now_ms);
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .map_err(|e| AudioError::Backend(format!("build i16 output stream: {e}")))?
+            }
             other => {
                 return Err(AudioError::Backend(format!(
                     "unsupported CoreAudio output format {other:?}"
@@ -188,6 +200,7 @@ impl MacAudioPlayback {
             _stream: stream,
             input,
             control,
+            gain_bits,
             device_name,
             out_rate_hz,
         })
@@ -236,6 +249,14 @@ impl MacAudioPlayback {
     /// Immediately zero and lock the playback ring on session stop/revocation (lock-free).
     pub fn revoke(&self) {
         self.control.revoke();
+    }
+
+    /// Update live playback gain in tenths of a dB without interrupting the `CoreAudio` stream.
+    pub fn set_gain_tenths_db(&self, gain_tenths_db: i16) {
+        self.gain_bits.store(
+            tenths_db_to_linear(gain_tenths_db).to_bits(),
+            Ordering::Relaxed,
+        );
     }
 
     /// Snapshot live ring health counters (lock-free).

@@ -14,12 +14,56 @@ use io_fabric_transport::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// Well-known track IDs for symmetric duplex audio/mic links.
 pub(crate) const TRACK_SYSTEM_AUDIO: u32 = 1;
 pub(crate) const TRACK_MIC_UPLINK: u32 = 2;
+
+/// Lock-free + instant-notify live gain handle shared between `io-fabric daemon` and a running
+/// [`run_connected_session`], allowing focus-coupled ducking and explicit `SetTrackGain` updates
+/// without dropping or reconnecting QUIC.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveGainControl {
+    tenths_db: Arc<AtomicI16>,
+    changed: Arc<Notify>,
+}
+
+impl LiveGainControl {
+    pub(crate) fn new(initial_tenths_db: i16) -> Self {
+        Self {
+            tenths_db: Arc::new(AtomicI16::new(initial_tenths_db)),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(crate) fn get(&self) -> i16 {
+        self.tenths_db.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, tenths_db: i16) {
+        self.tenths_db.store(tenths_db, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn notified(&self) {
+        self.changed.notified().await;
+    }
+}
+
+/// Format an actionable error message when macOS `CoreAudio` Process Tap capture fails to start.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn format_macos_capture_start_error(err: &str) -> String {
+    format!(
+        "failed to start macOS CoreAudio Process Tap capture: {err}\n\
+         macOS 14.2+ CoreAudio Process Tap requires System Audio Recording permission.\n\
+         Enable it at System Settings -> Privacy & Security -> Screen & System Audio Recording -> System Audio Recording Only\n\
+         for the terminal/app running io-fabric (or io-fabric itself), then restart it."
+    )
+}
 
 /// Runtime options shared by `io-fabric serve` and `io-fabric patch`.
 #[derive(Clone, Debug)]
@@ -41,6 +85,8 @@ pub(crate) struct LivePatchConfig {
     pub(crate) virtual_mic: bool,
     /// Optional gain/ducking in tenths of a dB for incoming remote audio (0 = unity, -60 = -6 dB).
     pub(crate) remote_audio_gain_tenths_db: i16,
+    /// Optional lock-free live gain handle for zero-reconnect ducking and `SetTrackGain` updates.
+    pub(crate) live_gain: Option<LiveGainControl>,
     /// Enable silence suppression (DTX / 2 Hz keepalive) on outgoing audio streams.
     pub(crate) dtx: bool,
     /// Enable 1-packet in-band piggyback IMA-ADPCM FEC for single-packet loss recovery.
@@ -313,13 +359,17 @@ where
         },
     );
     let mic_ctrl = mic_in.control();
+    let live_gain = cfg
+        .live_gain
+        .clone()
+        .unwrap_or_else(|| LiveGainControl::new(cfg.remote_audio_gain_tenths_db));
 
     #[cfg(target_os = "macos")]
     let mac_playback = if cfg.play_remote_audio {
         let pb = io_fabric_audio::macos::MacAudioPlayback::start(
             cfg.out_device.as_deref(),
             DEFAULT_SAMPLE_RATE_HZ,
-            cfg.remote_audio_gain_tenths_db,
+            live_gain.get(),
             start,
         )
         .map_err(|e| format!("failed to open macOS CoreAudio output: {e}"))?;
@@ -335,8 +385,39 @@ where
 
     let mut tasks = Vec::new();
 
+    #[cfg(target_os = "macos")]
+    if let Some(pb) = &mac_playback {
+        let pb_gain = Arc::clone(pb);
+        let gain_ctrl = live_gain.clone();
+        let running_gain = Arc::clone(&running);
+        tasks.push(tokio::spawn(async move {
+            let mut last_gain = gain_ctrl.get();
+            pb_gain.set_gain_tenths_db(last_gain);
+            while running_gain.load(Ordering::Acquire) {
+                let waiter = gain_ctrl.changed.notified();
+                tokio::pin!(waiter);
+                waiter.as_mut().enable();
+                let current = gain_ctrl.get();
+                if current != last_gain {
+                    pb_gain.set_gain_tenths_db(current);
+                    last_gain = current;
+                    continue;
+                }
+                waiter.await;
+                let updated = gain_ctrl.get();
+                if updated != last_gain {
+                    pb_gain.set_gain_tenths_db(updated);
+                    last_gain = updated;
+                }
+            }
+        }));
+    }
+
     // 1. Start local OS receivers first so virtual devices are warm before datagrams pump.
-    spawn_platform_receivers(&cfg, start, &running, stereo_out, mic_out, &mut tasks).await?;
+    spawn_platform_receivers(
+        &cfg, &live_gain, start, &running, stereo_out, mic_out, &mut tasks,
+    )
+    .await?;
 
     // 2. Incoming QUIC datagram demuxer (codec decode + PLC + DTX -> lock-free ASRC rings).
     {
@@ -671,17 +752,26 @@ fn spawn_platform_senders(
         }));
     }
     if cfg.capture_system_audio {
+        const MACOS_SILENCE_DIAGNOSTIC_FRAMES: u32 = 1000;
+
         let mut cap = io_fabric_audio::macos_capture::MacOsSystemAudioCapture::start(
             cfg.system_audio_target.as_deref(),
             DEFAULT_SAMPLE_RATE_HZ,
             DEFAULT_FRAME_SAMPLES,
         )
-        .map_err(|e| format!("failed to start macOS CoreAudio Process Tap capture: {e}"))?;
+        .map_err(|e| format_macos_capture_start_error(&e.to_string()))?;
+        let codec_label = match cfg.codec {
+            AudioCodec::Pcm16 => "pcm16",
+            AudioCodec::ImaAdpcm => "ima-adpcm",
+        };
         println!(
-            "Capturing macOS system audio: {} ({} Hz -> {} Hz stereo)",
+            "Capturing macOS system audio: {} ({} Hz -> {} Hz stereo, codec={codec_label}, dtx={}). \
+             If captured output is silent while audio is playing, check System Settings -> Privacy & Security -> \
+             Screen & System Audio Recording -> System Audio Recording Only.",
             cap.target_name(),
             cap.source_sample_rate_hz(),
-            DEFAULT_SAMPLE_RATE_HZ
+            DEFAULT_SAMPLE_RATE_HZ,
+            cfg.dtx,
         );
         let conn_tx = conn.clone();
         let running_tx = Arc::clone(running);
@@ -691,10 +781,27 @@ fn spawn_platform_senders(
         let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut sender = AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec);
+            let mut silence_frames: u32 = 0;
+            let mut silence_diag_armed = true;
             while running_tx.load(Ordering::Acquire) {
                 let Some(pcm) = cap.recv_frame().await else {
                     break;
                 };
+                if silence_diag_armed {
+                    if pcm.iter().all(|&b| b == 0) {
+                        silence_frames = silence_frames.saturating_add(1);
+                        if silence_frames >= MACOS_SILENCE_DIAGNOSTIC_FRAMES {
+                            eprintln!(
+                                "warning: macOS CoreAudio Process Tap has delivered 5s of exact digital silence. \
+                                 If audio is actively playing, check System Settings -> Privacy & Security -> \
+                                 Screen & System Audio Recording -> System Audio Recording Only for your terminal or io-fabric."
+                            );
+                            silence_diag_armed = false;
+                        }
+                    } else {
+                        silence_diag_armed = false;
+                    }
+                }
                 sender.send_s16le(&conn_tx, &pcm, &tx_count);
             }
         }));
@@ -716,6 +823,7 @@ fn spawn_platform_senders(
 #[cfg(target_os = "linux")]
 async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
+    live_gain: &LiveGainControl,
     start: Instant,
     running: &Arc<AtomicBool>,
     mut stereo_out: LockFreeAudioOutput,
@@ -730,16 +838,22 @@ async fn spawn_platform_receivers(
             LinuxAudioPlayback::spawn(cfg.out_device.as_deref(), DEFAULT_SAMPLE_RATE_HZ, 2)
                 .map_err(|e| format!("failed to start Linux playback: {e}"))?;
         let running_p = Arc::clone(running);
-        let gain_db = cfg.remote_audio_gain_tenths_db;
+        let live_gain = live_gain.clone();
         tasks.push(tokio::spawn(async move {
             let mut mixer = AudioMixer::default();
-            mixer.set_track_gain(TRACK_SYSTEM_AUDIO, gain_db);
+            let mut last_gain = live_gain.get();
+            mixer.set_track_gain(TRACK_SYSTEM_AUDIO, last_gain);
             let mut raw = vec![0i16; DEFAULT_FRAME_SAMPLES * 2];
             let mut out_pcm = vec![0i16; DEFAULT_FRAME_SAMPLES * 2];
             let mut bytes = vec![0u8; DEFAULT_FRAME_SAMPLES * 2 * 2];
             let mut ticker = tokio::time::interval(Duration::from_millis(5));
             while running_p.load(Ordering::Acquire) {
                 ticker.tick().await;
+                let current_gain = live_gain.get();
+                if current_gain != last_gain {
+                    mixer.set_track_gain(TRACK_SYSTEM_AUDIO, current_gain);
+                    last_gain = current_gain;
+                }
                 let now_ms = start.elapsed().as_millis() as u64;
                 stereo_out.pull_frames(&mut raw, now_ms);
                 mixer.mix_into(&[(TRACK_SYSTEM_AUDIO, &raw)], &mut out_pcm);
@@ -793,6 +907,7 @@ async fn spawn_platform_receivers(
 #[allow(clippy::unused_async)]
 async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
+    _live_gain: &LiveGainControl,
     _start: Instant,
     _running: &Arc<AtomicBool>,
     _stereo_out: LockFreeAudioOutput,
@@ -810,6 +925,7 @@ async fn spawn_platform_receivers(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn spawn_platform_receivers(
     _cfg: &LivePatchConfig,
+    _live_gain: &LiveGainControl,
     _start: Instant,
     _running: &Arc<AtomicBool>,
     _stereo_out: LockFreeAudioOutput,
@@ -817,4 +933,37 @@ async fn spawn_platform_receivers(
     _tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_gain_control_updates_and_notifies_waiters() {
+        let gain = LiveGainControl::new(0);
+        assert_eq!(gain.get(), 0);
+
+        let reader = gain.clone();
+        let waiter = tokio::spawn(async move {
+            reader.notified().await;
+            reader.get()
+        });
+
+        tokio::task::yield_now().await;
+        gain.set(-60);
+        assert_eq!(gain.get(), -60);
+        assert_eq!(waiter.await.expect("waiter task succeeded"), -60);
+    }
+
+    #[test]
+    fn macos_capture_start_error_explains_system_audio_recording_path() {
+        let msg = format_macos_capture_start_error("permission denied");
+        assert!(msg.contains("permission denied"));
+        assert!(msg.contains("macOS 14.2+ CoreAudio Process Tap"));
+        assert!(msg.contains("System Audio Recording"));
+        assert!(msg.contains(
+            "System Settings -> Privacy & Security -> Screen & System Audio Recording -> System Audio Recording Only"
+        ));
+    }
 }
