@@ -19,6 +19,67 @@ pub struct CallActivitySnapshot {
     pub active_clients: Vec<String>,
 }
 
+impl CallActivitySnapshot {
+    /// Return a copy of this snapshot with any client matching `ignored_clients` removed.
+    ///
+    /// Matching is case-insensitive and anchored to whole tokens:
+    /// - Exact match against the full client label (e.g. `"anomaly.hex"` or `"hex"`), or
+    /// - When a pattern has no `.`, exact match against the trailing dot-delimited bundle-ID
+    ///   segment (so `"hex"` matches `"anomaly.hex"` and `"com.kitlangton.Hex"`, but never
+    ///   `"hexchat"` or `"my-hex"`).
+    #[must_use]
+    pub fn without_ignored(&self, ignored_clients: &[String]) -> Self {
+        filter_ignored_clients(self.clone(), ignored_clients)
+    }
+}
+
+/// Returns `true` if `client` matches `pattern` by case-insensitive exact label or trailing
+/// dot-delimited bundle-ID segment (whole token only, never sloppy substring).
+#[must_use]
+pub fn client_matches_ignored(client: &str, pattern: &str) -> bool {
+    let client = client.trim();
+    let pattern = pattern.trim();
+    if client.is_empty() || pattern.is_empty() {
+        return false;
+    }
+    if client.eq_ignore_ascii_case(pattern) {
+        return true;
+    }
+    if !pattern.contains('.')
+        && client.contains('.')
+        && let Some(last_segment) = client.rsplit('.').next()
+        && last_segment.eq_ignore_ascii_case(pattern)
+    {
+        return true;
+    }
+    false
+}
+
+/// Filter out configured always-on microphone clients (such as dictation apps like `hex` or
+/// `anomaly.hex`) from a [`CallActivitySnapshot`], recomputing `mic_in_use`.
+#[must_use]
+pub fn filter_ignored_clients(
+    snapshot: CallActivitySnapshot,
+    ignored_clients: &[String],
+) -> CallActivitySnapshot {
+    if ignored_clients.is_empty() || snapshot.active_clients.is_empty() {
+        return snapshot;
+    }
+    let active_clients: Vec<String> = snapshot
+        .active_clients
+        .into_iter()
+        .filter(|client| {
+            !ignored_clients
+                .iter()
+                .any(|pattern| client_matches_ignored(client, pattern))
+        })
+        .collect();
+    CallActivitySnapshot {
+        mic_in_use: !active_clients.is_empty(),
+        active_clients,
+    }
+}
+
 /// Edge transition emitted by [`CallPinTracker::observe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallPinTransition {
@@ -969,5 +1030,45 @@ Source Output #43
         assert_eq!(tracker.observe(&active, t0), CallPinTransition::Pin);
         assert_eq!(tracker.observe(&inactive, t0), CallPinTransition::Unpin);
         assert!(!tracker.is_pinned());
+    }
+
+    #[test]
+    fn ignored_clients_filter_uses_anchored_exact_and_bundle_segment_matching() {
+        let ignored = vec!["hex".to_owned(), "com.example.dictate".to_owned()];
+
+        assert!(client_matches_ignored("hex", "hex"));
+        assert!(client_matches_ignored("HEX", "hex"));
+        assert!(client_matches_ignored("anomaly.hex", "hex"));
+        assert!(client_matches_ignored("com.kitlangton.Hex", "hex"));
+        assert!(client_matches_ignored("com.example.dictate", "com.example.dictate"));
+
+        // Must never match sloppy substrings or non-trailing segments.
+        assert!(!client_matches_ignored("hexchat", "hex"));
+        assert!(!client_matches_ignored("my-hex", "hex"));
+        assert!(!client_matches_ignored("hex.call", "hex"));
+        assert!(!client_matches_ignored("hex", ""));
+
+        let only_dictation = CallActivitySnapshot {
+            mic_in_use: true,
+            active_clients: vec!["anomaly.hex".to_owned(), "hex".to_owned()],
+        };
+        let filtered_empty = only_dictation.without_ignored(&ignored);
+        assert!(!filtered_empty.mic_in_use);
+        assert_eq!(filtered_empty.active_clients, Vec::<String>::new());
+
+        let mixed = CallActivitySnapshot {
+            mic_in_use: true,
+            active_clients: vec![
+                "ZOOM VoiceEngine".to_owned(),
+                "anomaly.hex".to_owned(),
+                "hexchat".to_owned(),
+            ],
+        };
+        let filtered_mixed = filter_ignored_clients(mixed, &ignored);
+        assert!(filtered_mixed.mic_in_use);
+        assert_eq!(
+            filtered_mixed.active_clients,
+            vec!["ZOOM VoiceEngine".to_owned(), "hexchat".to_owned()]
+        );
     }
 }

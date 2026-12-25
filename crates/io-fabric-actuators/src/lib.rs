@@ -14,7 +14,8 @@ pub mod watcher;
 pub use bluetooth::{BluetoothStep, BluetoothSwapPlan, plan_bluetooth_swap};
 pub use call_activity::{
     CallActivitySnapshot, CallPinTracker, CallPinTransition, DEFAULT_CALL_RELEASE_HYSTERESIS,
-    evaluate_macos_running_inputs, parse_linux_source_outputs, probe_local_call_activity,
+    client_matches_ignored, evaluate_macos_running_inputs, filter_ignored_clients,
+    parse_linux_source_outputs, probe_local_call_activity,
 };
 pub use discover::{
     DiscoverError, MacOsAudioDevice, build_macos_audio_endpoints, discover_local_audio_endpoints,

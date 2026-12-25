@@ -193,6 +193,15 @@ enum Command {
             allow_hyphen_values = true
         )]
         unfocused_duck_tenths_db: i16,
+        /// Microphone client names or bundle IDs to exclude from OS busy-call auto-pinning
+        /// (e.g. always-on dictation like `hex,anomaly.hex`). Repeatable or comma-separated.
+        #[arg(
+            long = "ignore-call-client",
+            value_name = "CLIENT",
+            value_delimiter = ',',
+            env = "IO_FABRIC_IGNORE_CALL_CLIENTS"
+        )]
+        ignore_call_clients: Vec<String>,
     },
     /// Query live status from the running local `io-fabric daemon` via `io-fabric-client`.
     Status {
@@ -365,6 +374,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             reported_latency_ms,
             capture_system_audio,
             unfocused_duck_tenths_db,
+            ignore_call_clients,
         } => {
             run_daemon(DaemonConfig {
                 bind_addr: bind,
@@ -377,6 +387,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 accept_capture_system_audio: capture_system_audio,
                 unfocused_duck_tenths_db,
                 enable_call_watcher: true,
+                ignore_call_clients,
             })
             .await
         }

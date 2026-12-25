@@ -59,6 +59,7 @@ pub(crate) struct DaemonConfig {
     pub(crate) accept_capture_system_audio: bool,
     pub(crate) unfocused_duck_tenths_db: i16,
     pub(crate) enable_call_watcher: bool,
+    pub(crate) ignore_call_clients: Vec<String>,
 }
 
 struct ManagedPeer {
@@ -78,6 +79,7 @@ struct DaemonState {
     link_store: LinkStore,
     allowlist: Arc<RwLock<Vec<NodeFingerprint>>>,
     unfocused_duck_tenths_db: i16,
+    ignore_call_clients: Vec<String>,
     call_pin_tracker: CallPinTracker,
     active_call_clients: Vec<String>,
     os_call_busy_endpoints: Vec<(PeerId, EndpointId)>,
@@ -125,9 +127,10 @@ impl DaemonState {
         snapshot: &CallActivitySnapshot,
         now: Instant,
     ) -> CallPinTransition {
+        let filtered = snapshot.without_ignored(&self.ignore_call_clients);
         self.active_call_clients
-            .clone_from(&snapshot.active_clients);
-        let transition = self.call_pin_tracker.observe(snapshot, now);
+            .clone_from(&filtered.active_clients);
+        let transition = self.call_pin_tracker.observe(&filtered, now);
         match transition {
             CallPinTransition::Pin => {
                 let focused = self.arbiter.focus_graph().focused().clone();
@@ -262,6 +265,12 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         link_store,
         allowlist,
         unfocused_duck_tenths_db: cfg.unfocused_duck_tenths_db,
+        ignore_call_clients: cfg
+            .ignore_call_clients
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect(),
         call_pin_tracker: CallPinTracker::with_default_hysteresis(),
         active_call_clients: Vec::new(),
         os_call_busy_endpoints: Vec::new(),
@@ -1244,6 +1253,7 @@ mod tests {
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
+            ignore_call_clients: Vec::new(),
         };
 
         let server = tokio::spawn(async move { run_daemon(cfg).await });
@@ -1342,6 +1352,7 @@ mod tests {
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
+            ignore_call_clients: Vec::new(),
         };
         let server1 = tokio::spawn(async move { run_daemon(cfg1).await });
         wait_for_socket(&sock_path).await;
@@ -1413,6 +1424,7 @@ mod tests {
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
+            ignore_call_clients: Vec::new(),
         };
         let server2 = tokio::spawn(async move { run_daemon(cfg2).await });
         wait_for_socket(&sock_path).await;
@@ -1477,6 +1489,7 @@ mod tests {
             accept_capture_system_audio: false,
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
             enable_call_watcher: false,
+            ignore_call_clients: Vec::new(),
         }
     }
 
@@ -1780,6 +1793,7 @@ mod tests {
             link_store: LinkStore::in_dir(cfg_dir),
             allowlist: Arc::new(RwLock::new(Vec::new())),
             unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            ignore_call_clients: Vec::new(),
             call_pin_tracker: CallPinTracker::with_default_hysteresis(),
             active_call_clients: Vec::new(),
             os_call_busy_endpoints: Vec::new(),
@@ -2082,5 +2096,58 @@ mod tests {
             peer.task.abort();
         }
         guard.quic.close();
+    }
+
+    #[tokio::test]
+    async fn ignored_call_clients_do_not_pin_os_call_while_real_calls_still_pin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer_a = PeerId::new("peer-a").unwrap();
+        let peer_b = PeerId::new("peer-b").unwrap();
+        let state = make_test_daemon_state(tmp.path(), peer_a.clone());
+        {
+            let mut guard = state.lock().await;
+            guard.ignore_call_clients = vec!["hex".to_owned(), "anomaly.hex".to_owned()];
+            insert_test_peer(&mut guard, peer_a.clone());
+            insert_test_peer(&mut guard, peer_b.clone());
+        }
+
+        let t0 = Instant::now();
+        let dictation_only = CallActivitySnapshot {
+            mic_in_use: true,
+            active_clients: vec!["anomaly.hex".to_owned(), "hex".to_owned()],
+        };
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&dictation_only, t0),
+                CallPinTransition::Unchanged
+            );
+            let status = guard.snapshot();
+            assert!(!status.pinned_rules.contains_key("os-call"));
+            assert_eq!(status.active_call_clients, Vec::<String>::new());
+        }
+
+        // A real call alongside always-on dictation still pins and reports only the real call.
+        let mixed_call = CallActivitySnapshot {
+            mic_in_use: true,
+            active_clients: vec!["ZOOM VoiceEngine".to_owned(), "anomaly.hex".to_owned()],
+        };
+        {
+            let mut guard = state.lock().await;
+            assert_eq!(
+                guard.apply_call_activity_snapshot(&mixed_call, t0 + Duration::from_secs(1)),
+                CallPinTransition::Pin
+            );
+            let status = guard.snapshot();
+            assert_eq!(status.pinned_rules.get("os-call"), Some(&peer_a));
+            assert_eq!(
+                status.active_call_clients,
+                vec!["ZOOM VoiceEngine".to_owned()]
+            );
+            for (_, peer) in std::mem::take(&mut guard.peers) {
+                peer.task.abort();
+            }
+            guard.quic.close();
+        }
     }
 }
