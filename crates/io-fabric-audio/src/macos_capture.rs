@@ -424,9 +424,10 @@ mod ffi {
         }
         resources.tap_id = tap_id;
 
-        let tap_uid = get_cf_string_property(tap_id, kAudioTapPropertyUID, "kAudioTapPropertyUID")?;
+        let tap_device_uid =
+            get_cf_string_property(tap_id, kAudioTapPropertyUID, "kAudioTapPropertyUID")?;
         let default_out_uid = get_default_output_device_uid().ok();
-        let agg_dict = build_aggregate_device_dict(&tap_uid, default_out_uid.as_deref())?;
+        let agg_dict = build_aggregate_device_dict(&tap_device_uid, default_out_uid.as_deref())?;
 
         let mut agg_id: AudioObjectID = kAudioObjectUnknown;
         // SAFETY: `agg_dict` contains valid CoreFoundation key/value types matching the
@@ -953,14 +954,12 @@ mod ffi {
         if status == kAudioHardwareNoError {
             return Ok(());
         }
-        let hint = match status {
-            kAudioHardwareNotRunningError => {
-                " (audio hardware not running or System Audio Capture permission denied)"
-            }
-            kAudioHardwareUnsupportedOperationError => {
-                " (requires macOS 14.2+ for CoreAudio Process Taps)"
-            }
-            _ => "",
+        let hint = if status == kAudioHardwareNotRunningError {
+            " (audio hardware not running or System Audio Capture permission denied)"
+        } else if status == kAudioHardwareUnsupportedOperationError {
+            " (requires macOS 14.2+ for CoreAudio Process Taps)"
+        } else {
+            ""
         };
         Err(AudioError::Backend(format!(
             "{context} failed: {}{hint}",
