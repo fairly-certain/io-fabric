@@ -89,7 +89,7 @@ struct LiveAudioArgs {
     #[arg(long)]
     virtual_mic: bool,
     /// Gain/ducking for incoming remote audio in tenths of a dB (0 = unity, -60 = -6 dB).
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     gain_tenths_db: i16,
     /// Enable silence suppression (DTX: drops 200 Hz audio to 2 Hz keepalives during silence).
     #[arg(
@@ -122,6 +122,7 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             out_device: a.out_device,
             virtual_mic: a.virtual_mic,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
+            live_gain: None,
             dtx: a.dtx,
             codec: a.codec.into(),
             test_tone: a.test_tone,
@@ -152,6 +153,13 @@ enum Command {
         /// Automatically capture system audio monitor for accepted inbound peers.
         #[arg(long)]
         capture_system_audio: bool,
+        /// Ducking gain in tenths of a dB applied to unfocused peers' remote audio (0 = unity, -60 = -6 dB).
+        #[arg(
+            long,
+            default_value_t = daemon::DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+            allow_hyphen_values = true
+        )]
+        unfocused_duck_tenths_db: i16,
     },
     /// Query live status from the running local `io-fabric daemon` via `io-fabric-client`.
     Status {
@@ -171,6 +179,23 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Move user focus to a peer on the running daemon (updates focus-coupled ducking).
+    Focus {
+        /// Peer ID to focus (e.g. `mac`).
+        peer: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Update live mix/ducking gain for a peer's remote audio in tenths of a dB (e.g. `-60` for -6 dB).
+    Duck {
+        /// Peer ID whose incoming audio gain to update.
+        peer: String,
+        /// Gain/ducking in tenths of a dB (0 = unity, -60 = -6 dB).
+        #[arg(allow_hyphen_values = true)]
+        tenths_db: i16,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Instruct the running daemon to supervise an auto-reconnecting peer link.
     Connect {
         #[arg(long)]
@@ -179,6 +204,10 @@ enum Command {
         addr: String,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Convenience preset enabling `--capture-system-audio --play-remote-audio --send-mic`
+        /// plus `--virtual-mic` where natively supported by the OS (`PipeWire` on Linux).
+        #[arg(long)]
+        bidirectional: bool,
         #[command(flatten)]
         audio: LiveAudioArgs,
     },
@@ -270,6 +299,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             allow_untrusted,
             virtual_mic,
             capture_system_audio,
+            unfocused_duck_tenths_db,
         } => {
             run_daemon(DaemonConfig {
                 bind_addr: bind,
@@ -278,6 +308,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 allow_untrusted,
                 accept_virtual_mic: virtual_mic,
                 accept_capture_system_audio: capture_system_audio,
+                unfocused_duck_tenths_db,
             })
             .await
         }
@@ -328,31 +359,44 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!("{msg}");
             Ok(())
         }
-        Command::Connect {
+        Command::Focus { peer, socket } => {
+            let client = resolve_client(socket)?;
+            let peer_id = PeerId::new(peer).map_err(|e| e.to_string())?;
+            let msg = client.focus_peer(peer_id).map_err(|e| e.to_string())?;
+            println!("{msg}");
+            Ok(())
+        }
+        Command::Duck {
             peer,
-            addr,
+            tenths_db,
             socket,
-            audio,
         } => {
             let client = resolve_client(socket)?;
             let peer_id = PeerId::new(peer).map_err(|e| e.to_string())?;
             let msg = client
-                .connect_peer(PeerLinkSpec {
-                    peer_id,
-                    addr,
-                    pin: audio.pin,
-                    capture_system_audio: audio.capture_system_audio,
-                    system_audio_target: audio.system_audio_target,
-                    send_mic: audio.send_mic,
-                    mic_device: audio.mic_device,
-                    play_remote_audio: audio.play_remote_audio,
-                    out_device: audio.out_device,
-                    virtual_mic: audio.virtual_mic,
-                    gain_tenths_db: audio.gain_tenths_db,
-                    dtx: audio.dtx,
-                    codec: Some(audio.codec.into()),
-                })
+                .set_track_gain(peer_id, tenths_db)
                 .map_err(|e| e.to_string())?;
+            println!("{msg}");
+            Ok(())
+        }
+        Command::Connect {
+            peer,
+            addr,
+            socket,
+            bidirectional,
+            audio,
+        } => {
+            let client = resolve_client(socket)?;
+            let peer_id = PeerId::new(peer).map_err(|e| e.to_string())?;
+            let os = current_os_kind();
+            if bidirectional && os == OsKind::MacOs && !audio.virtual_mic {
+                println!(
+                    "Note: --bidirectional on macOS enables system-audio capture, remote playback, and mic uplink; \
+                     virtual mic requires the optional CoreAudio HAL driver (pass --virtual-mic to opt in)."
+                );
+            }
+            let spec = build_connect_link_spec(peer_id, addr, audio, bidirectional, os);
+            let msg = client.connect_peer(spec).map_err(|e| e.to_string())?;
             println!("{msg}");
             Ok(())
         }
@@ -468,6 +512,42 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+    }
+}
+
+fn current_os_kind() -> OsKind {
+    if cfg!(target_os = "linux") {
+        OsKind::Linux
+    } else if cfg!(target_os = "macos") {
+        OsKind::MacOs
+    } else if cfg!(target_os = "android") {
+        OsKind::Android
+    } else {
+        OsKind::Sandbox
+    }
+}
+
+fn build_connect_link_spec(
+    peer_id: PeerId,
+    addr: String,
+    audio: LiveAudioArgs,
+    bidirectional: bool,
+    os: OsKind,
+) -> PeerLinkSpec {
+    PeerLinkSpec {
+        peer_id,
+        addr,
+        pin: audio.pin,
+        capture_system_audio: audio.capture_system_audio || bidirectional,
+        system_audio_target: audio.system_audio_target,
+        send_mic: audio.send_mic || bidirectional,
+        mic_device: audio.mic_device,
+        play_remote_audio: audio.play_remote_audio || bidirectional,
+        out_device: audio.out_device,
+        virtual_mic: audio.virtual_mic || (bidirectional && os == OsKind::Linux),
+        gain_tenths_db: audio.gain_tenths_db,
+        dtx: audio.dtx,
+        codec: Some(audio.codec.into()),
     }
 }
 
@@ -743,4 +823,147 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_focus_command() {
+        let cli = Cli::try_parse_from(["io-fabric", "focus", "mac"]).expect("parse focus");
+        match cli.command {
+            Command::Focus { peer, socket } => {
+                assert_eq!(peer, "mac");
+                assert!(socket.is_none());
+            }
+            other => panic!("expected Command::Focus, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_duck_command_with_negative_gain() {
+        let cli = Cli::try_parse_from(["io-fabric", "duck", "mac", "-60"]).expect("parse duck");
+        match cli.command {
+            Command::Duck {
+                peer,
+                tenths_db,
+                socket,
+            } => {
+                assert_eq!(peer, "mac");
+                assert_eq!(tenths_db, -60);
+                assert!(socket.is_none());
+            }
+            other => panic!("expected Command::Duck, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_daemon_unfocused_duck_default_and_negative_override() {
+        let default_cli = Cli::try_parse_from(["io-fabric", "daemon"]).expect("parse daemon");
+        match default_cli.command {
+            Command::Daemon {
+                unfocused_duck_tenths_db,
+                ..
+            } => assert_eq!(unfocused_duck_tenths_db, -60),
+            other => panic!("expected Command::Daemon, got {other:?}"),
+        }
+
+        let override_cli =
+            Cli::try_parse_from(["io-fabric", "daemon", "--unfocused-duck-tenths-db", "-90"])
+                .expect("parse daemon override");
+        match override_cli.command {
+            Command::Daemon {
+                unfocused_duck_tenths_db,
+                ..
+            } => assert_eq!(unfocused_duck_tenths_db, -90),
+            other => panic!("expected Command::Daemon, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_connect_bidirectional_preset_resolves_per_os() {
+        let parse_connect = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("parse connect");
+            match cli.command {
+                Command::Connect {
+                    peer,
+                    addr,
+                    bidirectional,
+                    audio,
+                    ..
+                } => (peer, addr, bidirectional, audio),
+                other => panic!("expected Command::Connect, got {other:?}"),
+            }
+        };
+
+        let (peer, addr, bidirectional, audio) = parse_connect(&[
+            "io-fabric",
+            "connect",
+            "--peer",
+            "mac",
+            "--addr",
+            "10.0.0.2:45454",
+            "--bidirectional",
+            "--gain-tenths-db",
+            "-60",
+        ]);
+        assert!(bidirectional);
+        assert_eq!(audio.gain_tenths_db, -60);
+        let linux_spec = build_connect_link_spec(
+            PeerId::new(peer.clone()).expect("peer id"),
+            addr.clone(),
+            audio,
+            bidirectional,
+            OsKind::Linux,
+        );
+        assert!(linux_spec.capture_system_audio);
+        assert!(linux_spec.play_remote_audio);
+        assert!(linux_spec.send_mic);
+        assert!(linux_spec.virtual_mic);
+        assert_eq!(linux_spec.gain_tenths_db, -60);
+
+        let (peer, addr, bidirectional, audio) = parse_connect(&[
+            "io-fabric",
+            "connect",
+            "--peer",
+            "linux",
+            "--addr",
+            "10.0.0.1:45454",
+            "--bidirectional",
+        ]);
+        let mac_spec = build_connect_link_spec(
+            PeerId::new(peer).expect("peer id"),
+            addr,
+            audio,
+            bidirectional,
+            OsKind::MacOs,
+        );
+        assert!(mac_spec.capture_system_audio);
+        assert!(mac_spec.play_remote_audio);
+        assert!(mac_spec.send_mic);
+        assert!(!mac_spec.virtual_mic);
+
+        let (peer, addr, bidirectional, audio) = parse_connect(&[
+            "io-fabric",
+            "connect",
+            "--peer",
+            "linux",
+            "--addr",
+            "10.0.0.1:45454",
+            "--bidirectional",
+            "--virtual-mic",
+        ]);
+        let mac_explicit_vmic = build_connect_link_spec(
+            PeerId::new(peer).expect("peer id"),
+            addr,
+            audio,
+            bidirectional,
+            OsKind::MacOs,
+        );
+        assert!(mac_explicit_vmic.capture_system_audio);
+        assert!(mac_explicit_vmic.play_remote_audio);
+        assert!(mac_explicit_vmic.send_mic);
+        assert!(mac_explicit_vmic.virtual_mic);
+    }
 }
