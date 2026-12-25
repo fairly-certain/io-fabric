@@ -43,6 +43,7 @@ impl LiveReportedLatency {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) fn get(&self) -> u32 {
         self.latency_ms.load(Ordering::Acquire)
     }
