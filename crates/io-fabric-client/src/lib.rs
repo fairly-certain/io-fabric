@@ -370,6 +370,12 @@ impl FakeFabricClient {
                 mic_underruns: 0,
                 mic_deadman: 0,
                 gain_tenths_db: 0,
+                reordered_recovered: 4,
+                fec_recovered: 0,
+                plc_concealed: 0,
+                dtx_suppressed_frames: 1420,
+                active_profile: "LAN PCM".to_owned(),
+                fec_enabled: false,
                 remote_manifest: Some(mac_manifest),
             }],
             trusted_peers: vec![TrustedPeerRecord {
@@ -462,6 +468,16 @@ impl FabricClient for FakeFabricClient {
                     mic_underruns: 0,
                     mic_deadman: 0,
                     gain_tenths_db: spec.gain_tenths_db,
+                    reordered_recovered: 0,
+                    fec_recovered: 0,
+                    plc_concealed: 0,
+                    dtx_suppressed_frames: 0,
+                    active_profile: if spec.fec {
+                        "Wi-Fi FEC".to_owned()
+                    } else {
+                        "LAN PCM".to_owned()
+                    },
+                    fec_enabled: spec.fec,
                     remote_manifest: None,
                 });
                 Ok(DaemonResponse::Ack {

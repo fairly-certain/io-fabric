@@ -166,6 +166,14 @@ pub enum ControlMessage {
     Heartbeat {
         seq: u64,
     },
+    LinkFeedback {
+        loss_pct_hundredths: u16,
+        jitter_ms_tenths: u16,
+        rtt_ms: u32,
+        reordered_recovered: u64,
+        fec_recovered: u64,
+        plc_concealed: u64,
+    },
 }
 
 #[cfg(test)]
@@ -267,5 +275,21 @@ mod tests {
         assert!(dec_fec.has_fec());
         assert!(!dec_fec.is_dtx_silence());
         assert_eq!(dec_fec, fec);
+    }
+
+    #[test]
+    fn control_message_link_feedback_roundtrip() {
+        let msg = ControlMessage::LinkFeedback {
+            loss_pct_hundredths: 125,
+            jitter_ms_tenths: 43,
+            rtt_ms: 18,
+            reordered_recovered: 7,
+            fec_recovered: 3,
+            plc_concealed: 2,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains("\"type\":\"link_feedback\""));
+        let decoded: ControlMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, msg);
     }
 }

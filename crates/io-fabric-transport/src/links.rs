@@ -62,6 +62,8 @@ impl LinkStore {
         };
         let normalized = PeerLinkSpec {
             pin: normalized_pin,
+            fec: spec.fec,
+            adaptive: spec.adaptive,
             ..spec
         };
         let mut links = self.load()?;
@@ -132,6 +134,8 @@ mod tests {
             gain_tenths_db: gain,
             dtx: true,
             codec: Some(io_fabric_protocol::AudioCodec::PcmS16Le),
+            fec: false,
+            adaptive: true,
         }
     }
 
@@ -278,5 +282,41 @@ mod tests {
         let err = store.load().unwrap_err();
         assert!(err.to_string().contains("corrupt"));
         assert_eq!(fs::read(store.path()).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn legacy_links_json_defaults_fec_and_adaptive_and_roundtrips_explicit_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LinkStore::in_dir(tmp.path());
+        let legacy = br#"[
+            {
+                "peer_id": "mac",
+                "addr": "192.168.0.12:45454",
+                "capture_system_audio": true,
+                "send_mic": false,
+                "play_remote_audio": true,
+                "virtual_mic": false,
+                "gain_tenths_db": 0,
+                "dtx": true
+            }
+        ]"#;
+        write_private_atomic(store.path(), legacy).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded[0].fec);
+        assert!(loaded[0].adaptive);
+
+        let updated = PeerLinkSpec {
+            fec: true,
+            adaptive: false,
+            ..loaded[0].clone()
+        };
+        store.upsert(updated.clone()).unwrap();
+
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded, vec![updated]);
+        assert!(reloaded[0].fec);
+        assert!(!reloaded[0].adaptive);
     }
 }

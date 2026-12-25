@@ -58,6 +58,12 @@ pub struct PeerLinkSpec {
     /// Preferred outgoing wire audio codec (`None` defaults to `PcmS16Le`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec: Option<AudioCodec>,
+    /// Enable 1-packet in-band piggyback IMA-ADPCM FEC for single-packet loss recovery.
+    #[serde(default)]
+    pub fec: bool,
+    /// Enable closed-loop 2 Hz adaptive FEC/codec profile switching from peer telemetry.
+    #[serde(default = "default_true")]
+    pub adaptive: bool,
 }
 
 /// Connection lifecycle state of a supervised peer link.
@@ -90,6 +96,18 @@ pub struct PeerLinkSnapshot {
     pub mic_underruns: u64,
     pub mic_deadman: u64,
     pub gain_tenths_db: i16,
+    #[serde(default)]
+    pub reordered_recovered: u64,
+    #[serde(default)]
+    pub fec_recovered: u64,
+    #[serde(default)]
+    pub plc_concealed: u64,
+    #[serde(default)]
+    pub dtx_suppressed_frames: u64,
+    #[serde(default)]
+    pub active_profile: String,
+    #[serde(default)]
+    pub fec_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_manifest: Option<CapabilityManifest>,
 }
@@ -161,4 +179,110 @@ pub enum DaemonResponse {
     TrustedPeers { peers: Vec<TrustedPeerRecord> },
     Ack { message: String },
     Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_link_spec_deserializes_legacy_json_with_defaults() {
+        let legacy = r#"{
+            "peer_id": "mac",
+            "addr": "192.168.0.12:45454",
+            "capture_system_audio": true,
+            "send_mic": false,
+            "play_remote_audio": true,
+            "virtual_mic": false,
+            "gain_tenths_db": -10,
+            "dtx": true
+        }"#;
+
+        let spec: PeerLinkSpec = serde_json::from_str(legacy).unwrap();
+        assert_eq!(spec.peer_id.as_str(), "mac");
+        assert!(!spec.fec);
+        assert!(spec.adaptive);
+    }
+
+    #[test]
+    fn peer_link_snapshot_deserializes_legacy_json_with_defaults() {
+        let legacy = r#"{
+            "peer_id": "mac",
+            "remote_addr": "192.168.0.12:45454",
+            "state": { "status": "connected" },
+            "rtt_ms": 6,
+            "tx_packets": 100,
+            "rx_packets": 99,
+            "audio_queued_frames": 480,
+            "audio_underruns": 0,
+            "audio_overruns": 0,
+            "audio_deadman": 0,
+            "mic_queued_frames": 0,
+            "mic_underruns": 0,
+            "mic_deadman": 0,
+            "gain_tenths_db": 0
+        }"#;
+
+        let snap: PeerLinkSnapshot = serde_json::from_str(legacy).unwrap();
+        assert_eq!(snap.reordered_recovered, 0);
+        assert_eq!(snap.fec_recovered, 0);
+        assert_eq!(snap.plc_concealed, 0);
+        assert_eq!(snap.dtx_suppressed_frames, 0);
+        assert_eq!(snap.active_profile, "");
+        assert!(!snap.fec_enabled);
+    }
+
+    #[test]
+    fn peer_link_spec_and_snapshot_roundtrip_new_fields() {
+        let spec = PeerLinkSpec {
+            peer_id: PeerId::new("mac").unwrap(),
+            addr: "192.168.0.12:45454".to_owned(),
+            pin: None,
+            capture_system_audio: true,
+            system_audio_target: None,
+            send_mic: false,
+            mic_device: None,
+            play_remote_audio: true,
+            out_device: None,
+            virtual_mic: false,
+            gain_tenths_db: 0,
+            dtx: true,
+            codec: Some(AudioCodec::PcmS16Le),
+            fec: true,
+            adaptive: false,
+        };
+        let spec_json = serde_json::to_string(&spec).unwrap();
+        let spec_back: PeerLinkSpec = serde_json::from_str(&spec_json).unwrap();
+        assert_eq!(spec_back, spec);
+        assert!(spec_back.fec);
+        assert!(!spec_back.adaptive);
+
+        let snap = PeerLinkSnapshot {
+            peer_id: PeerId::new("mac").unwrap(),
+            remote_addr: "192.168.0.12:45454".to_owned(),
+            fingerprint: None,
+            state: PeerLinkState::Connected,
+            rtt_ms: Some(12),
+            tx_packets: 1_000,
+            rx_packets: 995,
+            audio_queued_frames: 960,
+            audio_underruns: 1,
+            audio_overruns: 2,
+            audio_deadman: 0,
+            mic_queued_frames: 480,
+            mic_underruns: 0,
+            mic_deadman: 0,
+            gain_tenths_db: -30,
+            reordered_recovered: 4,
+            fec_recovered: 3,
+            plc_concealed: 1,
+            dtx_suppressed_frames: 1420,
+            active_profile: "Wi-Fi FEC".to_owned(),
+            fec_enabled: true,
+            remote_manifest: None,
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        let snap_back: PeerLinkSnapshot = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_back, snap);
+    }
 }
