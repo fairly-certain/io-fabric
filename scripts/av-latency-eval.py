@@ -322,25 +322,36 @@ def generate_stimulus(sample_rate_hz: int = SAMPLE_RATE_HZ) -> np.ndarray:
     chirp_len = ms_to_samples(CHIRP_DURATION_MS)
     fade_len = ms_to_samples(CHIRP_FADE_MS)
     t_chirp = np.arange(chirp_len, dtype=np.float64) / float(sample_rate_hz)
-    chirp = sp_signal.chirp(
+    window = np.ones(chirp_len, dtype=np.float64)
+    fade_hann = np.hanning(2 * fade_len)
+    window[:fade_len] = fade_hann[:fade_len]
+    window[-fade_len:] = fade_hann[fade_len:]
+
+    chirp_up = sp_signal.chirp(
         t_chirp,
         f0=CHIRP_F0_HZ,
         t1=CHIRP_DURATION_MS / 1_000.0,
         f1=CHIRP_F1_HZ,
         method="logarithmic",
-    )
-    window = np.ones(chirp_len, dtype=np.float64)
-    fade_hann = np.hanning(2 * fade_len)
-    window[:fade_len] = fade_hann[:fade_len]
-    window[-fade_len:] = fade_hann[fade_len:]
-    chirp = chirp * window
-    chirp *= CHIRP_PEAK / max(float(np.max(np.abs(chirp))), 1e-12)
+    ) * window
+    chirp_up *= CHIRP_PEAK / max(float(np.max(np.abs(chirp_up))), 1e-12)
+
+    # Descending second chirp (6000 -> 200 Hz) is orthogonal to the ascending chirp,
+    # eliminating +/- 750 ms GCC-PHAT sidelobe aliasing in reverberant acoustic captures.
+    chirp_down = sp_signal.chirp(
+        t_chirp,
+        f0=CHIRP_F1_HZ,
+        t1=CHIRP_DURATION_MS / 1_000.0,
+        f1=CHIRP_F0_HZ,
+        method="logarithmic",
+    ) * window
+    chirp_down *= CHIRP_PEAK / max(float(np.max(np.abs(chirp_down))), 1e-12)
 
     chirp1_start = burst_start + burst_len
-    out[chirp1_start : chirp1_start + chirp_len] = chirp
+    out[chirp1_start : chirp1_start + chirp_len] = chirp_up
 
     chirp2_start = chirp1_start + chirp_len + ms_to_samples(INTER_CHIRP_SILENCE_MS)
-    out[chirp2_start : chirp2_start + chirp_len] = chirp
+    out[chirp2_start : chirp2_start + chirp_len] = chirp_down
 
     return out
 
@@ -728,6 +739,7 @@ def render_report_png(
     sw_delay = metrics.get("io_fabric_sw_delay_ms")
     bt_delay = metrics.get("bluetooth_air_delay_ms")
     total_delay = metrics.get("total_audio_delay_ms")
+    is_loopback = bool(metrics.get("acoustic_loopback_mode"))
     linux_rep = metrics.get("linux_reported_sink_latency_ms")
     mac_rep = metrics.get("mac_coreaudio_reported_latency_ms")
     residual = metrics.get("residual_av_lipsync_error_ms")
@@ -737,12 +749,14 @@ def render_report_png(
     if bt_delay is not None:
         budget_rows.append(("Bluetooth air delay", float(bt_delay), COL_ACOUSTIC))
     if total_delay is not None:
-        budget_rows.append(("Total measured delay", float(total_delay), COL_LINUX))
+        total_label = "Acoustic round-trip (incl. mic return)" if is_loopback else "Total measured delay"
+        budget_rows.append((total_label, float(total_delay), COL_LINUX))
     if linux_rep is not None:
-        budget_rows.append(("Linux reported sink latency", float(linux_rep), COL_REPORTED))
+        budget_rows.append(("Linux reported sink latency (1-way)", float(linux_rep), COL_REPORTED))
     if mac_rep is not None:
-        budget_rows.append(("Mac CoreAudio reported latency", float(mac_rep), "#94A3B8"))
-    if residual is not None:
+        mac_label = "Mac CoreAudio (external idle query)" if is_loopback else "Mac CoreAudio reported latency"
+        budget_rows.append((mac_label, float(mac_rep), "#94A3B8"))
+    if residual is not None and not is_loopback:
         budget_rows.append(("Residual A/V lip-sync error", float(residual), COL_RESIDUAL if abs(residual) > 45.0 else "#15803D"))
 
     if budget_rows:
@@ -770,7 +784,12 @@ def render_report_png(
             else:
                 ax_bar.text(v - 0.015 * (span_max - span_min), y, text, va="center", ha="right", fontsize=8.5, fontweight="bold", color=COL_INK)
 
-        ax_bar.legend(loc="lower right", frameon=True, facecolor=COL_BG, edgecolor=COL_GRID, fontsize=8.0)
+        ax_bar.legend(
+            loc="lower right",
+            bbox_to_anchor=(1.0, 1.02),
+            frameon=False,
+            fontsize=8.0,
+        )
 
     ax_bar.grid(True, axis="x", color=COL_GRID, linewidth=0.7, zorder=0)
     ax_bar.spines["top"].set_visible(False)
@@ -1096,6 +1115,7 @@ def query_linux_sink_latency(linux_sink: str | None) -> dict[str, Any]:
             info["reasons"].append(str(exc))
 
     # 2. pw-dump
+    info["pw_dump_process_latency_ms"] = None
     if shutil.which("pw-dump") is None:
         info["reasons"].append("pw-dump unavailable for PipeWire node inspection")
     elif sink_name:
@@ -1121,14 +1141,30 @@ def query_linux_sink_latency(linux_sink: str | None) -> dict[str, Any]:
                     info["pw_dump_latency_internal_ms"] = float(lat_ns) / 1e6
                 if params.get("ProcessLatency"):
                     info["pw_dump_process_latency"] = params.get("ProcessLatency")
+                    for entry in params["ProcessLatency"]:
+                        ns_val = entry.get("ns") if isinstance(entry, dict) else None
+                        if isinstance(ns_val, (int, float)) and ns_val > 0:
+                            info["pw_dump_process_latency_ms"] = float(ns_val) / 1e6
+                            break
                 if params.get("Latency"):
                     info["pw_dump_latency_params"] = params.get("Latency")
+                    if info["pw_dump_process_latency_ms"] is None:
+                        for entry in params["Latency"]:
+                            if not isinstance(entry, dict):
+                                continue
+                            if entry.get("direction") == "Input":
+                                min_ns = entry.get("minNs")
+                                if isinstance(min_ns, (int, float)) and min_ns > 0:
+                                    info["pw_dump_process_latency_ms"] = float(min_ns) / 1e6
+                                    break
         except (RuntimeError, json.JSONDecodeError) as exc:
             logger.warning("pw-dump query failed: {}", exc)
             info["reasons"].append(f"pw-dump error: {exc}")
 
-    # Pick best non-zero reported value, otherwise record explicit reason.
-    if info["pactl_latency_ms"] is not None and info["pactl_latency_ms"] > 0.0:
+    # Pick best non-zero reported value (live PipeWire ProcessLatency/Latency(Input) first).
+    if info["pw_dump_process_latency_ms"] is not None and info["pw_dump_process_latency_ms"] > 0.0:
+        info["linux_reported_sink_latency_ms"] = info["pw_dump_process_latency_ms"]
+    elif info["pactl_latency_ms"] is not None and info["pactl_latency_ms"] > 0.0:
         info["linux_reported_sink_latency_ms"] = info["pactl_latency_ms"]
     elif info["pw_dump_latency_internal_ms"] is not None and info["pw_dump_latency_internal_ms"] > 0.0:
         info["linux_reported_sink_latency_ms"] = info["pw_dump_latency_internal_ms"]
@@ -1272,10 +1308,19 @@ def run_live(args: argparse.Namespace) -> int:
     mac_reported_ms = mac_lat_info.get("mac_coreaudio_reported_latency_ms")
 
     # 3. Simultaneous capture + playback.
+    capture_mac_digital = not args.skip_mac_digital
+    use_local_acoustic_loopback = bool(args.acoustic_loopback_device)
+    if not capture_mac_digital and not args.acoustic and not use_local_acoustic_loopback:
+        raise ValueError("--skip-mac-digital requires --acoustic or --acoustic-loopback-device")
+
     run_id = f"{time.time_ns()}-{os.getpid()}"
-    remote_digital_wav = f"/tmp/io-fabric-eval-{run_id}-digital.wav"
-    remote_acoustic_wav = f"/tmp/io-fabric-eval-{run_id}-acoustic.wav" if args.acoustic else None
-    remote_files_to_clean = [remote_digital_wav] + ([remote_acoustic_wav] if remote_acoustic_wav else [])
+    remote_digital_wav = f"/tmp/io-fabric-eval-{run_id}-digital.wav" if capture_mac_digital else None
+    remote_acoustic_wav = (
+        f"/tmp/io-fabric-eval-{run_id}-acoustic.wav"
+        if (args.acoustic and not use_local_acoustic_loopback)
+        else None
+    )
+    remote_files_to_clean = [p for p in (remote_digital_wav, remote_acoustic_wav) if p is not None]
 
     procs: list[tuple[str, subprocess.Popen[str]]] = []
     stimulus = generate_stimulus(SAMPLE_RATE_HZ)
@@ -1326,25 +1371,46 @@ def run_live(args: argparse.Namespace) -> int:
             linux_proc = subprocess.Popen(linux_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             procs.append(("linux_monitor", linux_proc))
 
-            # Spawn Mac digital pre-Bluetooth capture.
-            remote_digital_cmd = (
-                "export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH; "
-                f"{shlex.quote(remote_bin)} capture-wav "
-                f"--out {shlex.quote(remote_digital_wav)} "
-                f"--duration-ms {int(args.capture_ms)} "
-                "--system-audio --json"
-            )
-            mac_digital_proc = subprocess.Popen(
-                _ssh_cmd(args.mac_host, remote_digital_cmd),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            procs.append(("mac_digital", mac_digital_proc))
+            # Spawn Mac digital pre-Bluetooth capture (optional when --skip-mac-digital).
+            if capture_mac_digital and remote_digital_wav is not None:
+                remote_digital_cmd = (
+                    "export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH; "
+                    f"{shlex.quote(remote_bin)} capture-wav "
+                    f"--out {shlex.quote(remote_digital_wav)} "
+                    f"--duration-ms {int(args.capture_ms)} "
+                    "--system-audio --json"
+                )
+                mac_digital_proc = subprocess.Popen(
+                    _ssh_cmd(args.mac_host, remote_digital_cmd),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                procs.append(("mac_digital", mac_digital_proc))
 
-            # Optionally spawn Mac acoustic mic capture.
+            # Optionally spawn acoustic mic capture (remote Mac mic or local PipeWire loopback device such as `io-fabric-mic`).
             mac_acoustic_proc: subprocess.Popen[str] | None = None
-            if args.acoustic and remote_acoustic_wav is not None:
+            if use_local_acoustic_loopback:
+                assert local_bin is not None
+                local_acoustic_cmd = [
+                    local_bin,
+                    "capture-wav",
+                    "--out",
+                    str(local_acoustic_wav),
+                    "--duration-ms",
+                    str(args.capture_ms),
+                    "--device",
+                    args.acoustic_loopback_device,
+                    "--json",
+                ]
+                mac_acoustic_proc = subprocess.Popen(
+                    local_acoustic_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                procs.append(("mac_acoustic", mac_acoustic_proc))
+            elif args.acoustic and remote_acoustic_wav is not None:
                 remote_acoustic_cmd = (
                     "export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH; "
                     f"{shlex.quote(remote_bin)} capture-wav "
@@ -1411,20 +1477,21 @@ def run_live(args: argparse.Namespace) -> int:
                     capture_meta[name] = parsed
 
             # Pull remote WAV(s) via scp.
-            _run_checked(
-                [
-                    "scp",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    f"{args.mac_host}:{remote_digital_wav}",
-                    str(local_digital_wav),
-                ],
-                timeout_s=15.0,
-                desc="scp mac_digital WAV",
-            )
-            if args.acoustic and remote_acoustic_wav is not None:
+            if capture_mac_digital and remote_digital_wav is not None:
+                _run_checked(
+                    [
+                        "scp",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=5",
+                        f"{args.mac_host}:{remote_digital_wav}",
+                        str(local_digital_wav),
+                    ],
+                    timeout_s=15.0,
+                    desc="scp mac_digital WAV",
+                )
+            if args.acoustic and not use_local_acoustic_loopback and remote_acoustic_wav is not None:
                 _run_checked(
                     [
                         "scp",
@@ -1441,29 +1508,61 @@ def run_live(args: argparse.Namespace) -> int:
 
             # 4. Load WAVs and run GCC-PHAT cross-correlation.
             linux_samples, linux_sr = read_wav_mono_f64(linux_wav)
-            digital_samples, digital_sr = read_wav_mono_f64(local_digital_wav)
+            linux_peak = float(np.max(np.abs(linux_samples))) if linux_samples.size else 0.0
+            logger.info("linux_monitor loaded: {} samples @ {} Hz, peak={:.5f}", linux_samples.size, linux_sr, linux_peak)
             if linux_sr != SAMPLE_RATE_HZ:
                 raise RuntimeError(f"linux_monitor sample rate mismatch: expected {SAMPLE_RATE_HZ}, got {linux_sr}")
-            if digital_sr != SAMPLE_RATE_HZ:
-                raise RuntimeError(f"mac_digital sample rate mismatch: expected {SAMPLE_RATE_HZ}, got {digital_sr}")
 
             max_lag_ms = max(500.0, float(args.capture_ms) - 500.0)
-            linux_wav_onset_ms, linux_snr, linux_lags, linux_cc = gcc_phat_delay_ms(
-                stimulus, linux_samples, SAMPLE_RATE_HZ, max_lag_ms=max_lag_ms
-            )
-            digital_wav_onset_ms, digital_snr, digital_lags, digital_cc = gcc_phat_delay_ms(
-                stimulus, digital_samples, SAMPLE_RATE_HZ, max_lag_ms=max_lag_ms
-            )
-
+            try:
+                linux_wav_onset_ms, linux_snr, linux_lags, linux_cc = gcc_phat_delay_ms(
+                    stimulus, linux_samples, SAMPLE_RATE_HZ, max_lag_ms=max_lag_ms
+                )
+            except ValueError as exc:
+                raise RuntimeError(f"linux_monitor GCC-PHAT failed (peak={linux_peak:.5f}): {exc}") from exc
             if linux_snr < MIN_PEAK_SNR:
                 raise RuntimeError(f"linux_monitor GCC-PHAT SNR too low ({linux_snr:.2f}x < {MIN_PEAK_SNR}x) — silent or corrupted capture")
-            if digital_snr < MIN_PEAK_SNR:
-                raise RuntimeError(f"mac_digital GCC-PHAT SNR too low ({digital_snr:.2f}x < {MIN_PEAK_SNR}x) — silent or corrupted capture")
 
-            linux_started_ms = float(capture_meta["linux_monitor"]["started_unix_ms"])
-            digital_started_ms = float(capture_meta["mac_digital"]["started_unix_ms"])
+            linux_meta = capture_meta["linux_monitor"]
+            linux_started_ms = float(linux_meta.get("first_frame_unix_ms") or linux_meta["started_unix_ms"])
             linux_onset_wall_ms = linux_started_ms + linux_wav_onset_ms
-            mac_digital_onset_wall_ms = (digital_started_ms - clock_sync.clock_offset_ms) + digital_wav_onset_ms
+
+            digital_samples: np.ndarray | None = None
+            digital_wav_onset_ms: float | None = None
+            digital_snr: float | None = None
+            digital_lags: np.ndarray | None = None
+            digital_cc: np.ndarray | None = None
+            mac_digital_onset_wall_ms: float | None = None
+            mac_digital_skip_reason: str | None = None
+
+            if capture_mac_digital:
+                digital_samples, digital_sr = read_wav_mono_f64(local_digital_wav)
+                if digital_sr != SAMPLE_RATE_HZ:
+                    raise RuntimeError(f"mac_digital sample rate mismatch: expected {SAMPLE_RATE_HZ}, got {digital_sr}")
+                try:
+                    d_onset, d_snr, d_lags, d_cc = gcc_phat_delay_ms(
+                        stimulus, digital_samples, SAMPLE_RATE_HZ, max_lag_ms=max_lag_ms
+                    )
+                    if d_snr < MIN_PEAK_SNR:
+                        raise ValueError(f"SNR too low ({d_snr:.2f}x < {MIN_PEAK_SNR}x)")
+                    digital_wav_onset_ms = d_onset
+                    digital_snr = d_snr
+                    digital_lags = d_lags
+                    digital_cc = d_cc
+                    digital_meta = capture_meta["mac_digital"]
+                    digital_started_ms = float(digital_meta.get("first_frame_unix_ms") or digital_meta["started_unix_ms"])
+                    mac_digital_onset_wall_ms = (digital_started_ms - clock_sync.clock_offset_ms) + digital_wav_onset_ms
+                except ValueError as exc:
+                    if args.acoustic:
+                        mac_digital_skip_reason = (
+                            f"mac_digital skipped ({exc}; macOS sshd typically lacks System Audio Recording Only TCC consent)"
+                        )
+                        logger.warning("{}", mac_digital_skip_reason)
+                        digital_samples = None
+                    else:
+                        raise RuntimeError(f"mac_digital GCC-PHAT failed: {exc}") from exc
+            else:
+                mac_digital_skip_reason = "skipped via --skip-mac-digital"
 
             acoustic_samples: np.ndarray | None = None
             acoustic_wav_onset_ms: float | None = None
@@ -1472,47 +1571,64 @@ def run_live(args: argparse.Namespace) -> int:
             acoustic_cc: np.ndarray | None = None
             mac_acoustic_onset_wall_ms: float | None = None
 
-            if args.acoustic:
+            if args.acoustic or use_local_acoustic_loopback:
                 acoustic_samples, acoustic_sr = read_wav_mono_f64(local_acoustic_wav)
+                acoustic_peak = float(np.max(np.abs(acoustic_samples))) if acoustic_samples.size else 0.0
+                logger.info("mac_acoustic loaded: {} samples @ {} Hz, peak={:.5f}", acoustic_samples.size, acoustic_sr, acoustic_peak)
                 if acoustic_sr != SAMPLE_RATE_HZ:
                     raise RuntimeError(f"mac_acoustic sample rate mismatch: expected {SAMPLE_RATE_HZ}, got {acoustic_sr}")
-                acoustic_wav_onset_ms, acoustic_snr, acoustic_lags, acoustic_cc = gcc_phat_delay_ms(
-                    stimulus, acoustic_samples, SAMPLE_RATE_HZ, max_lag_ms=max_lag_ms
-                )
+                try:
+                    acoustic_wav_onset_ms, acoustic_snr, acoustic_lags, acoustic_cc = gcc_phat_delay_ms(
+                        stimulus, acoustic_samples, SAMPLE_RATE_HZ, max_lag_ms=max_lag_ms
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(f"mac_acoustic GCC-PHAT failed (peak={acoustic_peak:.5f}): {exc}") from exc
                 if acoustic_snr < MIN_PEAK_SNR:
                     raise RuntimeError(
                         f"mac_acoustic GCC-PHAT SNR too low ({acoustic_snr:.2f}x < {MIN_PEAK_SNR}x) — silent or noisy mic capture"
                     )
-                acoustic_started_ms = float(capture_meta["mac_acoustic"]["started_unix_ms"])
-                mac_acoustic_onset_wall_ms = (acoustic_started_ms - clock_sync.clock_offset_ms) + acoustic_wav_onset_ms
+                acoustic_meta = capture_meta["mac_acoustic"]
+                acoustic_started_ms = float(acoustic_meta.get("first_frame_unix_ms") or acoustic_meta["started_unix_ms"])
+                if use_local_acoustic_loopback:
+                    # Captured on the same Linux clock (zero clock-offset uncertainty).
+                    mac_acoustic_onset_wall_ms = acoustic_started_ms + acoustic_wav_onset_ms
+                else:
+                    mac_acoustic_onset_wall_ms = (acoustic_started_ms - clock_sync.clock_offset_ms) + acoustic_wav_onset_ms
 
         finally:
             for _, proc in procs:
                 _terminate_proc(proc)
             # Always clean up temporary WAV files on Mac.
-            rm_targets = " ".join(shlex.quote(p) for p in remote_files_to_clean)
-            try:
-                _run_checked(
-                    _ssh_cmd(args.mac_host, f"rm -f {rm_targets}"),
-                    timeout_s=10.0,
-                    desc="cleanup remote temp WAVs",
-                )
-            except RuntimeError as exc:
-                logger.warning("Failed to clean up remote temp WAVs ({}): {}", rm_targets, exc)
+            if remote_files_to_clean:
+                rm_targets = " ".join(shlex.quote(p) for p in remote_files_to_clean)
+                try:
+                    _run_checked(
+                        _ssh_cmd(args.mac_host, f"rm -f {rm_targets}"),
+                        timeout_s=10.0,
+                        desc="cleanup remote temp WAVs",
+                    )
+                except RuntimeError as exc:
+                    logger.warning("Failed to clean up remote temp WAVs ({}): {}", rm_targets, exc)
 
     # Metrics computation.
     linux_capture_ms = linux_onset_wall_ms - play_start_unix_ms
-    mac_digital_ms = mac_digital_onset_wall_ms - play_start_unix_ms
+    mac_digital_ms = (mac_digital_onset_wall_ms - play_start_unix_ms) if mac_digital_onset_wall_ms is not None else None
     mac_acoustic_ms = (mac_acoustic_onset_wall_ms - play_start_unix_ms) if mac_acoustic_onset_wall_ms is not None else None
-    io_fabric_sw_delay_ms = mac_digital_onset_wall_ms - linux_onset_wall_ms
+    io_fabric_sw_delay_ms = (
+        (mac_digital_onset_wall_ms - linux_onset_wall_ms) if mac_digital_onset_wall_ms is not None else None
+    )
     bluetooth_air_delay_ms = (
-        (mac_acoustic_onset_wall_ms - mac_digital_onset_wall_ms) if mac_acoustic_onset_wall_ms is not None else None
+        (mac_acoustic_onset_wall_ms - mac_digital_onset_wall_ms)
+        if (mac_acoustic_onset_wall_ms is not None and mac_digital_onset_wall_ms is not None)
+        else None
     )
-    total_audio_delay_ms = (
-        (mac_acoustic_onset_wall_ms - linux_onset_wall_ms)
-        if mac_acoustic_onset_wall_ms is not None
-        else io_fabric_sw_delay_ms
-    )
+    if mac_acoustic_onset_wall_ms is not None:
+        total_audio_delay_ms = mac_acoustic_onset_wall_ms - linux_onset_wall_ms
+    elif io_fabric_sw_delay_ms is not None:
+        total_audio_delay_ms = io_fabric_sw_delay_ms
+    else:
+        raise RuntimeError("Neither mac_digital nor mac_acoustic produced a valid measurement")
+
     residual_av_lipsync_error_ms = (
         (total_audio_delay_ms - float(linux_reported_ms)) if linux_reported_ms is not None else None
     )
@@ -1524,9 +1640,11 @@ def run_live(args: argparse.Namespace) -> int:
         "io_fabric_sw_delay_ms": io_fabric_sw_delay_ms,
         "bluetooth_air_delay_ms": bluetooth_air_delay_ms,
         "total_audio_delay_ms": total_audio_delay_ms,
+        "acoustic_loopback_mode": use_local_acoustic_loopback,
         "linux_reported_sink_latency_ms": linux_reported_ms,
         "mac_coreaudio_reported_latency_ms": mac_reported_ms,
-        "residual_av_lipsync_error_ms": residual_av_lipsync_error_ms,
+        "residual_av_lipsync_error_ms": None if use_local_acoustic_loopback else residual_av_lipsync_error_ms,
+        "mac_digital_skip_reason": mac_digital_skip_reason,
     }
 
     report_tracks: list[TrackPlotData] = [
@@ -1542,24 +1660,43 @@ def run_live(args: argparse.Namespace) -> int:
             cc=linux_cc,
             delta_annotation=f"baseline 0.00 ms (play+{linux_capture_ms:.1f} ms)",
         ),
-        TrackPlotData(
-            label="Mac Digital (Pre-Bluetooth)",
-            colour=COL_DIGITAL,
-            samples=digital_samples,
-            sample_rate_hz=SAMPLE_RATE_HZ,
-            onset_in_wav_ms=digital_wav_onset_ms,
-            display_offset_ms=io_fabric_sw_delay_ms,
-            peak_snr=digital_snr,
-            lags_ms=digital_lags,
-            cc=digital_cc,
-            delta_annotation=f"{io_fabric_sw_delay_ms:+.2f} ms vs Linux",
-        ),
     ]
-    if args.acoustic and acoustic_samples is not None and acoustic_wav_onset_ms is not None and acoustic_snr is not None and acoustic_lags is not None and acoustic_cc is not None:
-        assert bluetooth_air_delay_ms is not None
+    if (
+        digital_samples is not None
+        and digital_wav_onset_ms is not None
+        and digital_snr is not None
+        and digital_lags is not None
+        and digital_cc is not None
+        and io_fabric_sw_delay_ms is not None
+    ):
         report_tracks.append(
             TrackPlotData(
-                label=f"Mac Acoustic ({args.mac_mic})",
+                label="Mac Digital (Pre-Bluetooth)",
+                colour=COL_DIGITAL,
+                samples=digital_samples,
+                sample_rate_hz=SAMPLE_RATE_HZ,
+                onset_in_wav_ms=digital_wav_onset_ms,
+                display_offset_ms=io_fabric_sw_delay_ms,
+                peak_snr=digital_snr,
+                lags_ms=digital_lags,
+                cc=digital_cc,
+                delta_annotation=f"{io_fabric_sw_delay_ms:+.2f} ms vs Linux",
+            )
+        )
+    if (args.acoustic or use_local_acoustic_loopback) and acoustic_samples is not None and acoustic_wav_onset_ms is not None and acoustic_snr is not None and acoustic_lags is not None and acoustic_cc is not None:
+        if use_local_acoustic_loopback:
+            acoustic_label = f"Acoustic Loopback (via {args.acoustic_loopback_device})"
+            acoustic_note = f"{total_audio_delay_ms:+.2f} ms round-trip (same Linux clock)"
+        else:
+            acoustic_label = f"Mac Acoustic ({args.mac_mic})"
+            acoustic_note = (
+                f"{total_audio_delay_ms:+.2f} ms vs Linux (BT {bluetooth_air_delay_ms:+.2f} ms)"
+                if bluetooth_air_delay_ms is not None
+                else f"{total_audio_delay_ms:+.2f} ms end-to-end vs Linux"
+            )
+        report_tracks.append(
+            TrackPlotData(
+                label=acoustic_label,
                 colour=COL_ACOUSTIC,
                 samples=acoustic_samples,
                 sample_rate_hz=SAMPLE_RATE_HZ,
@@ -1568,22 +1705,29 @@ def run_live(args: argparse.Namespace) -> int:
                 peak_snr=acoustic_snr,
                 lags_ms=acoustic_lags,
                 cc=acoustic_cc,
-                delta_annotation=f"{total_audio_delay_ms:+.2f} ms vs Linux (BT {bluetooth_air_delay_ms:+.2f} ms)",
+                delta_annotation=acoustic_note,
             )
         )
 
     png_path = out_dir / "av-latency-report.png"
     json_path = out_dir / "av-latency-report.json"
 
+    subtitle_text = (
+        f"Same Linux clock (0 ms skew)  •  "
+        f"Acoustic round-trip {total_audio_delay_ms:+.2f} ms (fwd + BT + mic return)  •  "
+        f"Linux 1-way sink {_format_ms(linux_reported_ms)}"
+        if use_local_acoustic_loopback
+        else (
+            f"Clock offset {clock_sync.clock_offset_ms:+.2f} ± {clock_sync.clock_uncertainty_ms:.2f} ms  •  "
+            f"Total acoustic {total_audio_delay_ms:+.2f} ms  •  "
+            f"Linux reported {_format_ms(linux_reported_ms)}  •  "
+            f"Residual lip-sync {_format_ms(residual_av_lipsync_error_ms, signed=True)}"
+        )
+    )
     render_report_png(
         png_path,
         title=f"io-fabric A/V Latency Report — Live ({args.mac_host})",
-        subtitle=(
-            f"Clock offset {clock_sync.clock_offset_ms:+.2f} ± {clock_sync.clock_uncertainty_ms:.2f} ms  •  "
-            f"SW delay {io_fabric_sw_delay_ms:+.2f} ms  •  "
-            f"BT air {_format_ms(bluetooth_air_delay_ms, signed=True)}  •  "
-            f"Residual lip-sync {_format_ms(residual_av_lipsync_error_ms, signed=True)}"
-        ),
+        subtitle=subtitle_text,
         tracks=report_tracks,
         metrics=metrics,
     )
@@ -1598,14 +1742,22 @@ def run_live(args: argparse.Namespace) -> int:
         "metrics": metrics,
         "gcc_phat": {
             "linux_monitor": {"wav_onset_ms": linux_wav_onset_ms, "peak_snr": linux_snr, "onset_wall_ms": linux_onset_wall_ms},
-            "mac_digital": {"wav_onset_ms": digital_wav_onset_ms, "peak_snr": digital_snr, "onset_wall_ms": mac_digital_onset_wall_ms},
+            "mac_digital": (
+                {
+                    "wav_onset_ms": digital_wav_onset_ms,
+                    "peak_snr": digital_snr,
+                    "onset_wall_ms": mac_digital_onset_wall_ms,
+                }
+                if mac_digital_onset_wall_ms is not None
+                else None
+            ),
             "mac_acoustic": (
                 {
                     "wav_onset_ms": acoustic_wav_onset_ms,
                     "peak_snr": acoustic_snr,
                     "onset_wall_ms": mac_acoustic_onset_wall_ms,
                 }
-                if args.acoustic
+                if (args.acoustic or use_local_acoustic_loopback)
                 else None
             ),
         },
@@ -1622,7 +1774,7 @@ def run_live(args: argparse.Namespace) -> int:
     print(
         f"LIVE EVAL COMPLETE\n"
         f"  clock_offset_ms        = {clock_sync.clock_offset_ms:+.3f} ± {clock_sync.clock_uncertainty_ms:.3f}\n"
-        f"  io_fabric_sw_delay_ms  = {io_fabric_sw_delay_ms:+.3f}\n"
+        f"  io_fabric_sw_delay_ms  = {_format_ms(io_fabric_sw_delay_ms, signed=True)}\n"
         f"  bluetooth_air_delay_ms = {_format_ms(bluetooth_air_delay_ms, signed=True)}\n"
         f"  total_audio_delay_ms   = {total_audio_delay_ms:+.3f}\n"
         f"  linux_reported_ms      = {_format_ms(linux_reported_ms)}\n"
@@ -1650,6 +1802,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output directory for PNG/JSON reports (default: /tmp for --self-test, ./av-latency-eval-out for --live).",
     )
     parser.add_argument("--acoustic", action="store_true", help="Also capture Mac microphone for Bluetooth air delay.")
+    parser.add_argument(
+        "--acoustic-loopback-device",
+        default=None,
+        help="Capture the Mac microphone locally via an io-fabric virtual mic (e.g. io-fabric-mic) on the same Linux clock.",
+    )
+    parser.add_argument(
+        "--skip-mac-digital",
+        action="store_true",
+        help="Skip Mac --system-audio capture (useful over SSH without System Audio Recording Only TCC consent).",
+    )
     parser.add_argument("--linux-sink", default=None, help="Explicit Linux PipeWire sink target name.")
     parser.add_argument("--mac-mic", default="MacBook Pro Microphone", help="Mac microphone device name for --acoustic.")
     parser.add_argument(
