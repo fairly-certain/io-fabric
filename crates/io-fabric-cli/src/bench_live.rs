@@ -4,6 +4,10 @@
 //! registers a `ManagedPeer` or touches audio/mic hardware, then sends only 20-byte `IOA2`
 //! DTX silence keepalives to sample smoothed RTT, negotiated MTU, and 5 ms burst pacing.
 
+use crate::perfetto_export::{
+    DtxPacketSample, LivePeerBenchTrace, PeerRttSample, SpanTiming, build_live_peer_trace,
+    write_trace_json,
+};
 use bytes::Bytes;
 use io_fabric_audio::FEC_MTU_MAX_BYTES;
 use io_fabric_transport::{
@@ -12,6 +16,7 @@ use io_fabric_transport::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::time::MissedTickBehavior;
 
@@ -59,6 +64,7 @@ pub(crate) async fn run_live_peer_bench(
     pin: Option<String>,
     samples: usize,
     burst: usize,
+    perfetto_out: Option<&Path>,
 ) -> Result<(), String> {
     validate_probe_bounds(samples, burst)?;
     let expected_pin = match pin {
@@ -74,9 +80,20 @@ pub(crate) async fn run_live_peer_bench(
         .load_or_generate()
         .map_err(|e| format!("failed to load local ML-DSA-65 identity: {e}"))?;
 
-    let report =
-        run_live_peer_probe_with_identity(peer_addr, expected_pin, identity, samples, burst)
-            .await?;
+    let (report, trace) = run_live_peer_probe_with_trace(
+        peer_addr,
+        expected_pin,
+        identity,
+        samples,
+        burst,
+        perfetto_out.is_some(),
+    )
+    .await?;
+
+    if let (Some(path), Some(trace)) = (perfetto_out, trace.as_ref()) {
+        let trace_file = build_live_peer_trace(trace);
+        write_trace_json(path, &trace_file)?;
+    }
 
     if json {
         println!(
@@ -92,6 +109,7 @@ pub(crate) async fn run_live_peer_bench(
 }
 
 /// Execute a live two-peer QUIC probe using an explicit local `ML-DSA-65` identity.
+#[cfg(test)]
 pub(crate) async fn run_live_peer_probe_with_identity(
     peer_addr: SocketAddr,
     expected_pin: Option<NodeFingerprint>,
@@ -99,7 +117,27 @@ pub(crate) async fn run_live_peer_probe_with_identity(
     samples: usize,
     burst: usize,
 ) -> Result<LivePeerBenchReport, String> {
+    let (report, _) =
+        run_live_peer_probe_with_trace(peer_addr, expected_pin, identity, samples, burst, false)
+            .await?;
+    Ok(report)
+}
+
+fn elapsed_us_since(origin: Instant, now: Instant) -> f64 {
+    now.saturating_duration_since(origin).as_secs_f64() * 1_000_000.0
+}
+
+/// Execute a live two-peer QUIC probe, optionally capturing timeline samples for Perfetto export.
+pub(crate) async fn run_live_peer_probe_with_trace(
+    peer_addr: SocketAddr,
+    expected_pin: Option<NodeFingerprint>,
+    identity: FabricIdentity,
+    samples: usize,
+    burst: usize,
+    capture_trace: bool,
+) -> Result<(LivePeerBenchReport, Option<LivePeerBenchTrace>), String> {
     validate_probe_bounds(samples, burst)?;
+    let origin = capture_trace.then(Instant::now);
 
     let local_fingerprint = identity.fingerprint().to_hex();
     let bind_addr = if peer_addr.is_ipv4() {
@@ -127,7 +165,12 @@ pub(crate) async fn run_live_peer_probe_with_identity(
                 ));
             }
         };
-    let handshake_ms = hs_start.elapsed().as_secs_f64() * 1_000.0;
+    let hs_end = Instant::now();
+    let handshake_ms = hs_end.duration_since(hs_start).as_secs_f64() * 1_000.0;
+    let handshake_span = origin.map(|orig| SpanTiming {
+        start_us: elapsed_us_since(orig, hs_start),
+        dur_us: elapsed_us_since(hs_start, hs_end),
+    });
     let peer_fingerprint = conn.peer_fingerprint().to_hex();
 
     // Do NOT open a control stream: remote `io-fabric daemon` stays parked in
@@ -136,6 +179,12 @@ pub(crate) async fn run_live_peer_probe_with_identity(
 
     // Phase 1: RTT sampling using 20-byte IOA2 DTX silence keepalives paced at 5 ms.
     let mut rtts_ms = Vec::with_capacity(samples);
+    let mut rtt_trace_samples = if origin.is_some() {
+        Vec::with_capacity(samples)
+    } else {
+        Vec::new()
+    };
+    let rtt_start = origin.map(|_| Instant::now());
     for idx in 0..samples {
         let frame = dtx_silence_frame(seq);
         seq = seq.wrapping_add(1);
@@ -146,8 +195,19 @@ pub(crate) async fn run_live_peer_probe_with_identity(
             return Err(format!("RTT probe send failed at sample {idx}: {e}"));
         }
         tokio::time::sleep(PACING_INTERVAL).await;
-        rtts_ms.push(conn.rtt().as_secs_f64() * 1_000.0);
+        let sample_ms = conn.rtt().as_secs_f64() * 1_000.0;
+        rtts_ms.push(sample_ms);
+        if let Some(orig) = origin {
+            rtt_trace_samples.push(PeerRttSample {
+                ts_us: elapsed_us_since(orig, Instant::now()),
+                rtt_ms: sample_ms,
+            });
+        }
     }
+    let rtt_probe_span = origin.zip(rtt_start).map(|(orig, s)| SpanTiming {
+        start_us: elapsed_us_since(orig, s),
+        dur_us: elapsed_us_since(s, Instant::now()),
+    });
 
     rtts_ms.sort_by(f64::total_cmp);
     let rtt_min_ms = rtts_ms.first().copied().unwrap_or(0.0);
@@ -172,6 +232,11 @@ pub(crate) async fn run_live_peer_probe_with_identity(
     let mut max_jitter_ms = 0.0_f64;
     let mut packets_sent = 0u64;
     let mut packets_failed = 0u64;
+    let mut dtx_packets = if origin.is_some() {
+        Vec::with_capacity(burst)
+    } else {
+        Vec::new()
+    };
 
     for _ in 0..burst {
         ticker.tick().await;
@@ -184,6 +249,13 @@ pub(crate) async fn run_live_peer_probe_with_identity(
             if jitter_ms > max_jitter_ms {
                 max_jitter_ms = jitter_ms;
             }
+            if let Some(orig) = origin {
+                dtx_packets.push(DtxPacketSample {
+                    ts_us: elapsed_us_since(orig, now),
+                    interval_ms: dt_ms,
+                    jitter_ms,
+                });
+            }
         }
         prev_send = Some(now);
 
@@ -195,7 +267,8 @@ pub(crate) async fn run_live_peer_probe_with_identity(
         }
     }
 
-    let dtx_burst_elapsed_ms = burst_start.elapsed().as_secs_f64() * 1_000.0;
+    let burst_end = Instant::now();
+    let dtx_burst_elapsed_ms = burst_end.duration_since(burst_start).as_secs_f64() * 1_000.0;
     let dtx_burst_mean_interval_ms = if interval_count > 0 {
         interval_sum_ms / interval_count as f64
     } else {
@@ -213,29 +286,51 @@ pub(crate) async fn run_live_peer_probe_with_identity(
     tokio::time::sleep(CLOSE_FLUSH_DELAY).await;
     peer.close();
 
-    Ok(LivePeerBenchReport {
-        peer_addr: peer_addr.to_string(),
-        peer_fingerprint,
-        local_fingerprint,
-        pinned: expected_pin.is_some(),
-        handshake_ms,
-        max_datagram_size,
-        wire_ready_for_audio,
-        rtt_samples: rtts_ms.len(),
-        rtt_min_ms,
-        rtt_p50_ms,
-        rtt_p95_ms,
-        rtt_p99_ms,
-        rtt_max_ms,
-        dtx_burst_packets_sent: packets_sent,
-        dtx_burst_packets_failed: packets_failed,
-        dtx_burst_bytes_sent,
-        dtx_burst_elapsed_ms,
-        dtx_burst_target_interval_ms: target_interval_ms,
-        dtx_burst_mean_interval_ms,
-        dtx_burst_max_jitter_ms: max_jitter_ms,
-        dtx_burst_send_rate_pps,
-    })
+    let trace = origin.zip(handshake_span).zip(rtt_probe_span).map(
+        |((orig, handshake), rtt_probe_span)| LivePeerBenchTrace {
+            peer_addr: peer_addr.to_string(),
+            pinned: expected_pin.is_some(),
+            handshake,
+            handshake_ms,
+            rtt_probe_span,
+            rtt_samples: rtt_trace_samples,
+            dtx_burst_span: SpanTiming {
+                start_us: elapsed_us_since(orig, burst_start),
+                dur_us: elapsed_us_since(burst_start, burst_end),
+            },
+            dtx_burst_packets_sent: packets_sent,
+            dtx_burst_packets_failed: packets_failed,
+            dtx_burst_bytes_sent,
+            dtx_packets,
+        },
+    );
+
+    Ok((
+        LivePeerBenchReport {
+            peer_addr: peer_addr.to_string(),
+            peer_fingerprint,
+            local_fingerprint,
+            pinned: expected_pin.is_some(),
+            handshake_ms,
+            max_datagram_size,
+            wire_ready_for_audio,
+            rtt_samples: rtts_ms.len(),
+            rtt_min_ms,
+            rtt_p50_ms,
+            rtt_p95_ms,
+            rtt_p99_ms,
+            rtt_max_ms,
+            dtx_burst_packets_sent: packets_sent,
+            dtx_burst_packets_failed: packets_failed,
+            dtx_burst_bytes_sent,
+            dtx_burst_elapsed_ms,
+            dtx_burst_target_interval_ms: target_interval_ms,
+            dtx_burst_mean_interval_ms,
+            dtx_burst_max_jitter_ms: max_jitter_ms,
+            dtx_burst_send_rate_pps,
+        },
+        trace,
+    ))
 }
 
 fn validate_probe_bounds(samples: usize, burst: usize) -> Result<(), String> {

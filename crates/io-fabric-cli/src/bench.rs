@@ -2,6 +2,10 @@
 //! resilience, local `ML-DSA-65` QUIC loopback latency/throughput, and host
 //! peripheral discovery latency.
 
+use crate::perfetto_export::{
+    DiscoveryRunSample, GlitchEventSample, LocalBenchTrace, PingSample, ScenarioSpanSample,
+    SpanTiming, build_local_bench_trace, write_trace_json,
+};
 use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
@@ -15,6 +19,7 @@ use io_fabric_transport::{
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const MIN_BENCH_DURATION_MS: u64 = 100;
@@ -196,8 +201,16 @@ struct ScheduledFecPacket {
 }
 
 /// Run the full benchmark suite and print either JSON or a human-readable summary.
-pub(crate) async fn run_bench(json: bool, duration_ms: u64) -> Result<(), String> {
-    let report = run_bench_suite(duration_ms).await?;
+pub(crate) async fn run_bench(
+    json: bool,
+    duration_ms: u64,
+    perfetto_out: Option<&Path>,
+) -> Result<(), String> {
+    let (report, trace) = run_bench_suite_with_trace(duration_ms, perfetto_out.is_some()).await?;
+    if let (Some(path), Some(trace)) = (perfetto_out, trace.as_ref()) {
+        let trace_file = build_local_bench_trace(trace);
+        write_trace_json(path, &trace_file)?;
+    }
     if json {
         let text = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize benchmark report: {e}"))?;
@@ -209,35 +222,216 @@ pub(crate) async fn run_bench(json: bool, duration_ms: u64) -> Result<(), String
 }
 
 /// Execute all DSP, `ML-DSA-65` QUIC loopback, and discovery benchmarks.
+#[cfg(test)]
 pub(crate) async fn run_bench_suite(duration_ms: u64) -> Result<BenchReport, String> {
+    let (report, _) = run_bench_suite_with_trace(duration_ms, false).await?;
+    Ok(report)
+}
+
+fn elapsed_us_since(origin: Instant, now: Instant) -> f64 {
+    now.saturating_duration_since(origin).as_secs_f64() * 1_000_000.0
+}
+
+fn push_glitch_events(
+    glitch_events: &mut Vec<GlitchEventSample>,
+    pipeline: &'static str,
+    scenario: &str,
+    ts_us: f64,
+    glitch_count: u64,
+    deadman_triggers: u64,
+    max_sample_jump: f64,
+) {
+    if glitch_count > 0 {
+        glitch_events.push(GlitchEventSample {
+            pipeline,
+            scenario: scenario.to_owned(),
+            kind: "glitch_jump",
+            ts_us,
+            count: glitch_count,
+            max_sample_jump,
+        });
+    }
+    if deadman_triggers > 0 {
+        glitch_events.push(GlitchEventSample {
+            pipeline,
+            scenario: scenario.to_owned(),
+            kind: "deadman",
+            ts_us,
+            count: deadman_triggers,
+            max_sample_jump,
+        });
+    }
+}
+
+/// Execute all DSP, `ML-DSA-65` QUIC loopback, and discovery benchmarks, optionally capturing
+/// per-step timeline samples for Perfetto Chrome Trace JSON export.
+pub(crate) async fn run_bench_suite_with_trace(
+    duration_ms: u64,
+    capture_trace: bool,
+) -> Result<(BenchReport, Option<LocalBenchTrace>), String> {
     let validated_ms = validate_duration_ms(duration_ms)?;
+    let origin = capture_trace.then(Instant::now);
+    let mut dsp_spans = Vec::new();
+    let mut glitch_events = Vec::new();
 
-    let dsp: Vec<DspScenarioReport> = DSP_SCENARIOS
-        .iter()
-        .map(|&(jitter_ms, loss_pct)| run_dsp_scenario(jitter_ms, loss_pct, validated_ms))
-        .collect();
+    let mut dsp = Vec::with_capacity(DSP_SCENARIOS.len());
+    for &(jitter_ms, loss_pct) in &DSP_SCENARIOS {
+        let start = origin.map(|_| Instant::now());
+        let (report, ring_fill_samples) =
+            run_dsp_scenario_with_fill(jitter_ms, loss_pct, validated_ms);
+        if let (Some(orig), Some(s)) = (origin, start) {
+            let end = Instant::now();
+            let start_us = elapsed_us_since(orig, s);
+            let dur_us = elapsed_us_since(s, end);
+            push_glitch_events(
+                &mut glitch_events,
+                "legacy",
+                &report.name,
+                start_us + dur_us * 0.5,
+                report.glitch_count,
+                report.deadman_triggers,
+                report.max_sample_jump,
+            );
+            dsp_spans.push(ScenarioSpanSample {
+                pipeline: "legacy",
+                name: report.name.clone(),
+                jitter_ms: report.jitter_ms,
+                loss_pct: report.loss_pct,
+                timing: SpanTiming { start_us, dur_us },
+                snr_db: report.snr_db,
+                glitch_jumps: report.glitch_count,
+                max_sample_jump: report.max_sample_jump,
+                fec_recovered: 0,
+                deadman_entries: report.deadman_triggers,
+                underruns: report.underruns,
+                overruns: report.overruns,
+                out_of_order_dropped: report.out_of_order_dropped,
+                reordered_recovered: 0,
+                plc_frames: 0,
+                packets_sent: report.packets_sent,
+                packets_dropped: report.packets_dropped,
+                ring_fill_samples,
+            });
+        }
+        dsp.push(report);
+    }
 
-    let live_pipeline: Vec<LivePipelineScenarioReport> = DSP_SCENARIOS
-        .iter()
-        .map(|&(jitter_ms, loss_pct)| run_live_pipeline_scenario(jitter_ms, loss_pct, validated_ms))
-        .collect();
+    let mut live_pipeline = Vec::with_capacity(DSP_SCENARIOS.len());
+    for &(jitter_ms, loss_pct) in &DSP_SCENARIOS {
+        let start = origin.map(|_| Instant::now());
+        let (report, ring_fill_samples) =
+            run_live_pipeline_scenario_with_fill(jitter_ms, loss_pct, validated_ms);
+        if let (Some(orig), Some(s)) = (origin, start) {
+            let end = Instant::now();
+            let start_us = elapsed_us_since(orig, s);
+            let dur_us = elapsed_us_since(s, end);
+            push_glitch_events(
+                &mut glitch_events,
+                "live",
+                &report.name,
+                start_us + dur_us * 0.5,
+                report.glitch_count,
+                report.deadman_triggers,
+                report.max_sample_jump,
+            );
+            dsp_spans.push(ScenarioSpanSample {
+                pipeline: "live",
+                name: report.name.clone(),
+                jitter_ms: report.jitter_ms,
+                loss_pct: report.loss_pct,
+                timing: SpanTiming { start_us, dur_us },
+                snr_db: report.snr_db,
+                glitch_jumps: report.glitch_count,
+                max_sample_jump: report.max_sample_jump,
+                fec_recovered: 0,
+                deadman_entries: report.deadman_triggers,
+                underruns: report.underruns,
+                overruns: report.overruns,
+                out_of_order_dropped: report.out_of_order_dropped,
+                reordered_recovered: report.reordered_recovered,
+                plc_frames: report.plc_frames,
+                packets_sent: report.packets_sent,
+                packets_dropped: report.packets_dropped,
+                ring_fill_samples,
+            });
+        }
+        live_pipeline.push(report);
+    }
 
-    let fec_pipeline: Vec<FecPipelineScenarioReport> = DSP_SCENARIOS
-        .iter()
-        .map(|&(jitter_ms, loss_pct)| run_fec_pipeline_scenario(jitter_ms, loss_pct, validated_ms))
-        .collect();
+    let mut fec_pipeline = Vec::with_capacity(DSP_SCENARIOS.len());
+    for &(jitter_ms, loss_pct) in &DSP_SCENARIOS {
+        let start = origin.map(|_| Instant::now());
+        let (report, ring_fill_samples) =
+            run_fec_pipeline_scenario_with_fill(jitter_ms, loss_pct, validated_ms);
+        if let (Some(orig), Some(s)) = (origin, start) {
+            let end = Instant::now();
+            let start_us = elapsed_us_since(orig, s);
+            let dur_us = elapsed_us_since(s, end);
+            push_glitch_events(
+                &mut glitch_events,
+                "fec",
+                &report.name,
+                start_us + dur_us * 0.5,
+                report.glitch_count,
+                report.deadman_triggers,
+                report.max_sample_jump,
+            );
+            dsp_spans.push(ScenarioSpanSample {
+                pipeline: "fec",
+                name: report.name.clone(),
+                jitter_ms: report.jitter_ms,
+                loss_pct: report.loss_pct,
+                timing: SpanTiming { start_us, dur_us },
+                snr_db: report.snr_db,
+                glitch_jumps: report.glitch_count,
+                max_sample_jump: report.max_sample_jump,
+                fec_recovered: report.fec_recovered,
+                deadman_entries: report.deadman_triggers,
+                underruns: report.underruns,
+                overruns: report.overruns,
+                out_of_order_dropped: report.out_of_order_dropped,
+                reordered_recovered: report.reordered_recovered,
+                plc_frames: report.plc_frames,
+                packets_sent: report.packets_sent,
+                packets_dropped: report.packets_dropped,
+                ring_fill_samples,
+            });
+        }
+        fec_pipeline.push(report);
+    }
 
-    let quic_loopback = run_quic_loopback(validated_ms).await?;
-    let discovery = run_discovery_bench().await?;
+    let (quic_loopback, quic_trace) = run_quic_loopback(validated_ms, origin).await?;
+    let (discovery, discovery_runs) = run_discovery_bench(origin).await?;
 
-    Ok(BenchReport {
+    let trace = quic_trace.map(|qt| LocalBenchTrace {
         duration_ms: validated_ms,
-        dsp,
-        live_pipeline,
-        fec_pipeline,
-        quic_loopback,
-        discovery,
-    })
+        dsp_spans,
+        glitch_events,
+        quic_handshake: qt.handshake,
+        quic_handshake_ms: quic_loopback.handshake_ms,
+        quic_ping_loop: qt.ping_loop,
+        quic_rtt_p50_ms: quic_loopback.rtt_p50_ms,
+        quic_rtt_p99_ms: quic_loopback.rtt_p99_ms,
+        quic_ping_samples: qt.ping_samples,
+        quic_burst: qt.burst,
+        quic_datagrams_sent: quic_loopback.datagrams_sent,
+        quic_datagrams_received: quic_loopback.datagrams_received,
+        quic_datagrams_dropped: quic_loopback.datagrams_dropped,
+        quic_throughput_mib_per_sec: quic_loopback.throughput_mib_per_sec,
+        discovery_runs,
+    });
+
+    Ok((
+        BenchReport {
+            duration_ms: validated_ms,
+            dsp,
+            live_pipeline,
+            fec_pipeline,
+            quic_loopback,
+            discovery,
+        },
+        trace,
+    ))
 }
 
 fn validate_duration_ms(duration_ms: u64) -> Result<u64, String> {
@@ -373,7 +567,16 @@ fn build_fec_scenario_stream(jitter_ms: u32, loss_pct: f64, duration_ms: u64) ->
     }
 }
 
+#[cfg(test)]
 fn run_dsp_scenario(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScenarioReport {
+    run_dsp_scenario_with_fill(jitter_ms, loss_pct, duration_ms).0
+}
+
+fn run_dsp_scenario_with_fill(
+    jitter_ms: u32,
+    loss_pct: f64,
+    duration_ms: u64,
+) -> (DspScenarioReport, usize) {
     let stream = build_dsp_scenario_stream(jitter_ms, loss_pct, duration_ms);
     let mut ring =
         DriftCompensatingRing::new(SAMPLE_RATE_HZ, CHANNELS, 35, 140, PLAYBACK_DEADMAN_MS);
@@ -427,20 +630,23 @@ fn run_dsp_scenario(jitter_ms: u32, loss_pct: f64, duration_ms: u64) -> DspScena
     let snr_db = compute_block_snr_db(&steady_samples);
     let stats = ring.stats();
 
-    DspScenarioReport {
-        name: format_dsp_scenario_name(jitter_ms, loss_pct),
-        jitter_ms,
-        loss_pct,
-        packets_sent: stream.total_packets,
-        packets_dropped: stream.packets_dropped,
-        underruns: stats.underruns,
-        overruns: stats.overruns,
-        deadman_triggers: stats.deadman_silenced,
-        out_of_order_dropped: stats.out_of_order_dropped,
-        glitch_count,
-        max_sample_jump,
-        snr_db,
-    }
+    (
+        DspScenarioReport {
+            name: format_dsp_scenario_name(jitter_ms, loss_pct),
+            jitter_ms,
+            loss_pct,
+            packets_sent: stream.total_packets,
+            packets_dropped: stream.packets_dropped,
+            underruns: stats.underruns,
+            overruns: stats.overruns,
+            deadman_triggers: stats.deadman_silenced,
+            out_of_order_dropped: stats.out_of_order_dropped,
+            glitch_count,
+            max_sample_jump,
+            snr_db,
+        },
+        stats.queued_frames.saturating_mul(CHANNELS),
+    )
 }
 
 fn deliver_ordered_to_live_pipeline(
@@ -468,11 +674,20 @@ fn deliver_ordered_to_live_pipeline(
     }
 }
 
+#[cfg(test)]
 fn run_live_pipeline_scenario(
     jitter_ms: u32,
     loss_pct: f64,
     duration_ms: u64,
 ) -> LivePipelineScenarioReport {
+    run_live_pipeline_scenario_with_fill(jitter_ms, loss_pct, duration_ms).0
+}
+
+fn run_live_pipeline_scenario_with_fill(
+    jitter_ms: u32,
+    loss_pct: f64,
+    duration_ms: u64,
+) -> (LivePipelineScenarioReport, usize) {
     let stream = build_dsp_scenario_stream(jitter_ms, loss_pct, duration_ms);
     let mut reorder = ReorderBuffer::default();
     let mut decoder = AudioStreamDecoder::new(SAMPLE_RATE_HZ, CHANNELS, FRAMES_PER_PACKET);
@@ -574,26 +789,29 @@ fn run_live_pipeline_scenario(
     let reorder_stats = reorder.stats();
     let rt_stats = ring_ctrl.stats();
 
-    LivePipelineScenarioReport {
-        name: format_dsp_scenario_name(jitter_ms, loss_pct),
-        jitter_ms,
-        loss_pct,
-        packets_sent: stream.total_packets,
-        packets_dropped: stream.packets_dropped,
-        underruns: rt_stats.base.underruns,
-        overruns: rt_stats.base.overruns,
-        deadman_triggers: rt_stats.base.deadman_silenced,
-        out_of_order_dropped: reorder_stats
-            .late_dropped
-            .saturating_add(reorder_stats.duplicates_dropped)
-            .saturating_add(rt_stats.base.out_of_order_dropped),
-        reordered_recovered: reorder_stats.reordered_recovered,
-        gaps_declared: reorder_stats.gaps_declared,
-        plc_frames,
-        glitch_count,
-        max_sample_jump,
-        snr_db,
-    }
+    (
+        LivePipelineScenarioReport {
+            name: format_dsp_scenario_name(jitter_ms, loss_pct),
+            jitter_ms,
+            loss_pct,
+            packets_sent: stream.total_packets,
+            packets_dropped: stream.packets_dropped,
+            underruns: rt_stats.base.underruns,
+            overruns: rt_stats.base.overruns,
+            deadman_triggers: rt_stats.base.deadman_silenced,
+            out_of_order_dropped: reorder_stats
+                .late_dropped
+                .saturating_add(reorder_stats.duplicates_dropped)
+                .saturating_add(rt_stats.base.out_of_order_dropped),
+            reordered_recovered: reorder_stats.reordered_recovered,
+            gaps_declared: reorder_stats.gaps_declared,
+            plc_frames,
+            glitch_count,
+            max_sample_jump,
+            snr_db,
+        },
+        rt_stats.base.queued_frames.saturating_mul(CHANNELS),
+    )
 }
 
 fn deliver_ordered_to_fec_pipeline(
@@ -618,11 +836,20 @@ fn deliver_ordered_to_fec_pipeline(
     }
 }
 
+#[cfg(test)]
 fn run_fec_pipeline_scenario(
     jitter_ms: u32,
     loss_pct: f64,
     duration_ms: u64,
 ) -> FecPipelineScenarioReport {
+    run_fec_pipeline_scenario_with_fill(jitter_ms, loss_pct, duration_ms).0
+}
+
+fn run_fec_pipeline_scenario_with_fill(
+    jitter_ms: u32,
+    loss_pct: f64,
+    duration_ms: u64,
+) -> (FecPipelineScenarioReport, usize) {
     let stream = build_fec_scenario_stream(jitter_ms, loss_pct, duration_ms);
     let mut reorder = ReorderBuffer::default();
     let mut decoder = FecAudioReceiver::new(SAMPLE_RATE_HZ, CHANNELS, FRAMES_PER_PACKET);
@@ -713,27 +940,30 @@ fn run_fec_pipeline_scenario(
     let decoder_stats = decoder.stats();
     let rt_stats = ring_ctrl.stats();
 
-    FecPipelineScenarioReport {
-        name: format_dsp_scenario_name(jitter_ms, loss_pct),
-        jitter_ms,
-        loss_pct,
-        packets_sent: stream.total_packets,
-        packets_dropped: stream.packets_dropped,
-        underruns: rt_stats.base.underruns,
-        overruns: rt_stats.base.overruns,
-        deadman_triggers: rt_stats.base.deadman_silenced,
-        out_of_order_dropped: reorder_stats
-            .late_dropped
-            .saturating_add(reorder_stats.duplicates_dropped)
-            .saturating_add(rt_stats.base.out_of_order_dropped),
-        reordered_recovered: reorder_stats.reordered_recovered,
-        gaps_declared: reorder_stats.gaps_declared,
-        fec_recovered: decoder_stats.fec_recovered_frames,
-        plc_frames: decoder_stats.plc_concealed_frames,
-        glitch_count,
-        max_sample_jump,
-        snr_db,
-    }
+    (
+        FecPipelineScenarioReport {
+            name: format_dsp_scenario_name(jitter_ms, loss_pct),
+            jitter_ms,
+            loss_pct,
+            packets_sent: stream.total_packets,
+            packets_dropped: stream.packets_dropped,
+            underruns: rt_stats.base.underruns,
+            overruns: rt_stats.base.overruns,
+            deadman_triggers: rt_stats.base.deadman_silenced,
+            out_of_order_dropped: reorder_stats
+                .late_dropped
+                .saturating_add(reorder_stats.duplicates_dropped)
+                .saturating_add(rt_stats.base.out_of_order_dropped),
+            reordered_recovered: reorder_stats.reordered_recovered,
+            gaps_declared: reorder_stats.gaps_declared,
+            fec_recovered: decoder_stats.fec_recovered_frames,
+            plc_frames: decoder_stats.plc_concealed_frames,
+            glitch_count,
+            max_sample_jump,
+            snr_db,
+        },
+        rt_stats.base.queued_frames.saturating_mul(CHANNELS),
+    )
 }
 
 fn measure_glitches(samples: &[f64]) -> (u64, f64) {
@@ -864,7 +1094,17 @@ fn compute_block_snr_db(samples: &[f64]) -> f64 {
     10.0 * (total_signal_power / total_noise_power.max(1e-12)).log10()
 }
 
-async fn run_quic_loopback(duration_ms: u64) -> Result<QuicLoopbackReport, String> {
+struct QuicLoopbackTrace {
+    handshake: SpanTiming,
+    ping_loop: SpanTiming,
+    ping_samples: Vec<PingSample>,
+    burst: SpanTiming,
+}
+
+async fn run_quic_loopback(
+    duration_ms: u64,
+    origin: Option<Instant>,
+) -> Result<(QuicLoopbackReport, Option<QuicLoopbackTrace>), String> {
     let loopback: SocketAddr = "127.0.0.1:0"
         .parse()
         .map_err(|e| format!("invalid loopback address: {e}"))?;
@@ -896,7 +1136,12 @@ async fn run_quic_loopback(duration_ms: u64) -> Result<QuicLoopbackReport, Strin
             return Err(format!("client connect failed: {e}"));
         }
     };
-    let handshake_ms = hs_start.elapsed().as_secs_f64() * 1_000.0;
+    let hs_end = Instant::now();
+    let handshake_ms = hs_end.duration_since(hs_start).as_secs_f64() * 1_000.0;
+    let handshake_span = origin.map(|orig| SpanTiming {
+        start_us: elapsed_us_since(orig, hs_start),
+        dur_us: elapsed_us_since(hs_start, hs_end),
+    });
 
     let (server_peer, server_conn) = match accept_task.await {
         Ok(Ok(pair)) => pair,
@@ -913,8 +1158,15 @@ async fn run_quic_loopback(duration_ms: u64) -> Result<QuicLoopbackReport, Strin
     };
 
     let datagrams_sent = (duration_ms / FRAME_MS).max(50);
-    let result =
-        run_quic_loopback_phases(&client_conn, &server_conn, handshake_ms, datagrams_sent).await;
+    let result = run_quic_loopback_phases(
+        &client_conn,
+        &server_conn,
+        handshake_ms,
+        datagrams_sent,
+        origin,
+        handshake_span,
+    )
+    .await;
 
     client_conn.close(b"bench_done");
     server_conn.close(b"bench_done");
@@ -929,7 +1181,9 @@ async fn run_quic_loopback_phases(
     server_conn: &FabricConnection,
     handshake_ms: f64,
     datagrams_sent: u64,
-) -> Result<QuicLoopbackReport, String> {
+    origin: Option<Instant>,
+    handshake_span: Option<SpanTiming>,
+) -> Result<(QuicLoopbackReport, Option<QuicLoopbackTrace>), String> {
     let server_conn_task = server_conn.clone();
     let server_task = tokio::spawn(async move {
         let (_ctrl_tx, mut ctrl_rx) = server_conn_task
@@ -1008,6 +1262,12 @@ async fn run_quic_loopback_phases(
     // Phase 1: Sequential 5 ms stereo echo RTT probe.
     let ping_payload = Bytes::from(vec![0x5Au8; FRAME_PAYLOAD_BYTES]);
     let mut rtts_ms = Vec::with_capacity(RTT_PING_COUNT as usize);
+    let mut ping_samples = if origin.is_some() {
+        Vec::with_capacity(RTT_PING_COUNT as usize)
+    } else {
+        Vec::new()
+    };
+    let ping_loop_start = origin.map(|_| Instant::now());
     for seq in 0..RTT_PING_COUNT {
         let frame = AudioFrame {
             track_id: RTT_TRACK_ID,
@@ -1027,7 +1287,15 @@ async fn run_quic_loopback_phases(
         loop {
             match tokio::time::timeout_at(deadline, client_conn.recv_audio_frame()).await {
                 Ok(Ok(echo)) if echo.track_id == RTT_TRACK_ID && echo.seq == seq => {
-                    rtts_ms.push(ping_start.elapsed().as_secs_f64() * 1_000.0);
+                    let ping_end = Instant::now();
+                    let echo_ms = ping_end.duration_since(ping_start).as_secs_f64() * 1_000.0;
+                    rtts_ms.push(echo_ms);
+                    if let Some(orig) = origin {
+                        ping_samples.push(PingSample {
+                            ts_us: elapsed_us_since(orig, ping_end),
+                            rtt_ms: echo_ms,
+                        });
+                    }
                     break;
                 }
                 Ok(Ok(_stale)) => {}
@@ -1039,6 +1307,10 @@ async fn run_quic_loopback_phases(
             }
         }
     }
+    let ping_loop_span = origin.zip(ping_loop_start).map(|(orig, s)| SpanTiming {
+        start_us: elapsed_us_since(orig, s),
+        dur_us: elapsed_us_since(s, Instant::now()),
+    });
 
     rtts_ms.sort_by(f64::total_cmp);
     let rtt_samples = rtts_ms.len();
@@ -1081,25 +1353,46 @@ async fn run_quic_loopback_phases(
             })?
             .map_err(|e| format!("server task panicked: {e}"))??;
 
-    let elapsed_secs = burst_start.elapsed().as_secs_f64().max(1e-9);
+    let burst_end = Instant::now();
+    let elapsed_secs = burst_end
+        .duration_since(burst_start)
+        .as_secs_f64()
+        .max(1e-9);
     let elapsed_ms = elapsed_secs * 1_000.0;
     let datagrams_dropped = datagrams_sent.saturating_sub(datagrams_received);
     let throughput_datagrams_per_sec = datagrams_received as f64 / elapsed_secs;
     let total_bytes = datagrams_received as f64 * (FRAME_PAYLOAD_BYTES as f64);
     let throughput_mib_per_sec = total_bytes / (1024.0 * 1024.0) / elapsed_secs;
 
-    Ok(QuicLoopbackReport {
-        handshake_ms,
-        rtt_samples,
-        rtt_p50_ms,
-        rtt_p99_ms,
-        datagrams_sent,
-        datagrams_received,
-        datagrams_dropped,
-        throughput_datagrams_per_sec,
-        throughput_mib_per_sec,
-        elapsed_ms,
-    })
+    let quic_trace =
+        origin
+            .zip(handshake_span)
+            .zip(ping_loop_span)
+            .map(|((orig, handshake), ping_loop)| QuicLoopbackTrace {
+                handshake,
+                ping_loop,
+                ping_samples,
+                burst: SpanTiming {
+                    start_us: elapsed_us_since(orig, burst_start),
+                    dur_us: elapsed_us_since(burst_start, burst_end),
+                },
+            });
+
+    Ok((
+        QuicLoopbackReport {
+            handshake_ms,
+            rtt_samples,
+            rtt_p50_ms,
+            rtt_p99_ms,
+            datagrams_sent,
+            datagrams_received,
+            datagrams_dropped,
+            throughput_datagrams_per_sec,
+            throughput_mib_per_sec,
+            elapsed_ms,
+        },
+        quic_trace,
+    ))
 }
 
 fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
@@ -1110,25 +1403,44 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-async fn run_discovery_bench() -> Result<DiscoveryBenchReport, String> {
+async fn run_discovery_bench(
+    origin: Option<Instant>,
+) -> Result<(DiscoveryBenchReport, Vec<DiscoveryRunSample>), String> {
     let mut samples_ms = Vec::with_capacity(DISCOVERY_RUNS);
+    let mut run_samples = if origin.is_some() {
+        Vec::with_capacity(DISCOVERY_RUNS)
+    } else {
+        Vec::new()
+    };
     let mut endpoint_count = 0usize;
     let mut bluetooth_count = 0usize;
 
     for run_idx in 0..DISCOVERY_RUNS {
-        let (elapsed_ms, manifest) = tokio::task::spawn_blocking(|| {
+        let (start, end, manifest) = tokio::task::spawn_blocking(|| {
             let start = Instant::now();
             let manifest = discover_local_manifest(None);
-            (start.elapsed().as_secs_f64() * 1_000.0, manifest)
+            (start, Instant::now(), manifest)
         })
         .await
         .map_err(|e| format!("discovery task panicked on run {}: {e}", run_idx + 1))?;
 
         let manifest =
             manifest.map_err(|e| format!("discovery failed on run {}: {e}", run_idx + 1))?;
+        let elapsed_ms = end.duration_since(start).as_secs_f64() * 1_000.0;
         samples_ms.push(elapsed_ms);
         endpoint_count = manifest.endpoints.len();
         bluetooth_count = manifest.bluetooth_devices.len();
+        if let Some(orig) = origin {
+            run_samples.push(DiscoveryRunSample {
+                run_idx,
+                timing: SpanTiming {
+                    start_us: elapsed_us_since(orig, start),
+                    dur_us: elapsed_us_since(start, end),
+                },
+                endpoint_count,
+                bluetooth_count,
+            });
+        }
     }
 
     let first_ms = samples_ms.first().copied().unwrap_or(0.0);
@@ -1136,15 +1448,18 @@ async fn run_discovery_bench() -> Result<DiscoveryBenchReport, String> {
     let max_ms = samples_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let avg_ms = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
 
-    Ok(DiscoveryBenchReport {
-        runs: samples_ms.len(),
-        first_ms,
-        avg_ms,
-        min_ms,
-        max_ms,
-        endpoint_count,
-        bluetooth_count,
-    })
+    Ok((
+        DiscoveryBenchReport {
+            runs: samples_ms.len(),
+            first_ms,
+            avg_ms,
+            min_ms,
+            max_ms,
+            endpoint_count,
+            bluetooth_count,
+        },
+        run_samples,
+    ))
 }
 
 fn print_human_report(report: &BenchReport) {

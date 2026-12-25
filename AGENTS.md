@@ -13,4 +13,5 @@
   - `cargo nextest run --locked --no-tests=fail`
   - `cargo test --locked --doc`
 - **Local Rust builds (Ohm):** Use `RUSTUP_TOOLCHAIN=ohm make check` with no `RUSTC_WRAPPER`. Keep stock `cargo` (`1.100.0`) for `make release` and CI.
+- **Perfetto benchmark traces:** `io-fabric bench --perfetto-out <path.json>` exports Chrome Trace JSON (`{"traceEvents":[...]}`) for both the local DSP/QUIC/discovery suite and `--peer <ADDR>` live probes.
 - **Shared-working-tree hygiene:** Stage only explicit paths you touched; never run `git add -A` or `git stash`.

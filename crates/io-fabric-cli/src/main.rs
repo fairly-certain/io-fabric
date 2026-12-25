@@ -8,6 +8,7 @@ mod bench_live;
 mod capture_wav;
 mod daemon;
 mod live;
+mod perfetto_export;
 
 use capture_wav::{CaptureWavConfig, DEFAULT_CAPTURE_DURATION_MS, run_capture_wav};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -307,6 +308,9 @@ enum Command {
         /// Number of 5 ms `IOA2` DTX silence packets in the live pacing burst when `--peer` is set.
         #[arg(long, default_value_t = bench_live::DEFAULT_LIVE_BURST)]
         burst: usize,
+        /// Write a Perfetto Chrome Trace JSON timeline (`{"traceEvents":[...]}`) to this path.
+        #[arg(long)]
+        perfetto_out: Option<PathBuf>,
     },
     /// Capture local mic or system audio directly into a 48 kHz 16-bit PCM WAV file.
     CaptureWav {
@@ -580,13 +584,22 @@ async fn run(cli: Cli) -> Result<(), String> {
             pin,
             samples,
             burst,
+            perfetto_out,
         } => {
             if let Some(peer_addr) = peer {
-                bench_live::run_live_peer_bench(json, peer_addr, pin, samples, burst).await
+                bench_live::run_live_peer_bench(
+                    json,
+                    peer_addr,
+                    pin,
+                    samples,
+                    burst,
+                    perfetto_out.as_deref(),
+                )
+                .await
             } else if pin.is_some() {
                 Err("--pin requires --peer <ADDR>".to_owned())
             } else {
-                bench::run_bench(json, duration_ms).await
+                bench::run_bench(json, duration_ms, perfetto_out.as_deref()).await
             }
         }
         Command::CaptureWav {
@@ -1301,6 +1314,8 @@ mod tests {
             "--burst",
             "100",
             "--json",
+            "--perfetto-out",
+            "/tmp/live.perfetto.json",
         ])
         .expect("parse live bench");
         match cli.command {
@@ -1310,6 +1325,7 @@ mod tests {
                 pin,
                 samples,
                 burst,
+                perfetto_out,
                 ..
             } => {
                 assert!(json);
@@ -1317,6 +1333,33 @@ mod tests {
                 assert_eq!(pin.as_deref(), Some(hex_pin.as_str()));
                 assert_eq!(samples, 100);
                 assert_eq!(burst, 100);
+                assert_eq!(perfetto_out, Some(PathBuf::from("/tmp/live.perfetto.json")));
+            }
+            other => panic!("expected Command::Bench, got {other:?}"),
+        }
+
+        let local_cli = Cli::try_parse_from([
+            "io-fabric",
+            "bench",
+            "--duration-ms",
+            "250",
+            "--perfetto-out",
+            "/tmp/local.perfetto.json",
+        ])
+        .expect("parse local bench perfetto-out");
+        match local_cli.command {
+            Command::Bench {
+                duration_ms,
+                peer,
+                perfetto_out,
+                ..
+            } => {
+                assert_eq!(duration_ms, 250);
+                assert!(peer.is_none());
+                assert_eq!(
+                    perfetto_out,
+                    Some(PathBuf::from("/tmp/local.perfetto.json"))
+                );
             }
             other => panic!("expected Command::Bench, got {other:?}"),
         }
