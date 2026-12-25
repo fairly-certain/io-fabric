@@ -30,4 +30,4 @@ RUSTUP_TOOLCHAIN=ohm make discover
 RUSTUP_TOOLCHAIN=ohm make sim
 ```
 
-See [io-fabric-plan.md](io-fabric-plan.md) for the phased engineering roadmap and [AGENTS.md](AGENTS.md) for repository invariants.
+See [AGENTS.md](AGENTS.md) for repository invariants and development checks.
