@@ -22,7 +22,8 @@ Moving your headphones, microphone, camera, keyboard, clipboard, or biometric ap
 | `io-fabric-actuators` | OS-local discovery (`PipeWire`/`BlueZ` on Linux, `CoreAudio`/Bluetooth on macOS) and guarded Bluetooth handoff plans |
 | `io-fabric-transport` | `#![forbid(unsafe_code)]` post-quantum `ML-DSA-65` RFC 7250 RPK mutual-TLS 1.3 QUIC transport with RFC 9221 `IOA1` audio datagrams and framed control streams |
 | `io-fabric-audio` | `#![forbid(unsafe_code)]` ASRC drift-compensating ring buffer with 40 ms deadman, N-track mixer, zero-root Linux `PipeWire` virtual mic/capture/playback, and native macOS `CoreAudio` (`cpal`) |
-| `io-fabric-cli` | `io-fabric` CLI (`discover`, `serve`, `patch`, `sim`, `bt-plan`) |
+| `io-fabric-client` | `#![forbid(unsafe_code)]` ultra-thin Unix socket client (`UnixFabricClient`) and deterministic `FakeFabricClient` (zero `quinn`/`rustls`/`cpal`/`tokio`) for embedding into desktop apps (`plugged-in-desktop`, `somewhere-desktop`) |
+| `io-fabric-cli` | `io-fabric` CLI and single-owner local daemon (`daemon`, `status`, `trust`, `connect`, `serve`, `patch`, `discover`, `sim`, `bt-plan`) |
 
 ## Quickstart
 

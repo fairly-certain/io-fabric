@@ -3,18 +3,23 @@
 
 #![forbid(unsafe_code)]
 
+mod daemon;
 mod live;
 
 use clap::{Args, Parser, Subcommand};
+use daemon::{DaemonConfig, run_daemon};
 use io_fabric_actuators::{discover_local_manifest, plan_bluetooth_swap};
 use io_fabric_arbiter::{LeaseArbiter, RouteRule, virtual_endpoint};
+use io_fabric_client::{FabricClient, UnixFabricClient};
 use io_fabric_protocol::{
     AudioCodec, AudioFormat, BluetoothDeviceInfo, CapabilityManifest, EgressScope,
     EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, EndpointSelector, LeaseSpec,
-    MediaPrivacyMode, MicSignalReport, OsKind, PeerId, RoutingPolicy, SpatialEdge,
+    MediaPrivacyMode, MicSignalReport, OsKind, PeerId, PeerLinkSpec, RoutingPolicy, SpatialEdge,
+    TrustedPeerRecord,
 };
 use live::{LivePatchConfig, run_patch, run_serve};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
@@ -85,6 +90,56 @@ impl From<LiveAudioArgs> for LivePatchConfig {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the single-owner background daemon (`io-fabric.sock` + persistent `ML-DSA-65` identity).
+    Daemon {
+        /// Local UDP bind address (default `0.0.0.0:45454`).
+        #[arg(long, default_value = "0.0.0.0:45454")]
+        bind: SocketAddr,
+        /// Optional override for `~/.config/io-fabric`.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// Optional override for `io-fabric.sock`.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Accept any valid `ML-DSA-65` peer on inbound connections (initial LAN pairing).
+        #[arg(long)]
+        allow_untrusted: bool,
+        /// Automatically expose `"IO Fabric Microphone"` for accepted inbound peers.
+        #[arg(long)]
+        virtual_mic: bool,
+        /// Automatically capture system audio monitor for accepted inbound peers.
+        #[arg(long)]
+        capture_system_audio: bool,
+    },
+    /// Query live status from the running local `io-fabric daemon` via `io-fabric-client`.
+    Status {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trust a remote peer's 64-hex `ML-DSA-65` fingerprint on the running daemon.
+    Trust {
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long)]
+        addr: Option<String>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Instruct the running daemon to supervise an auto-reconnecting peer link.
+    Connect {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        addr: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[command(flatten)]
+        audio: LiveAudioArgs,
+    },
     /// Discover live audio sinks, microphones, and Bluetooth devices on this host.
     Discover {
         /// Optional peer ID override (defaults to hostname).
@@ -148,6 +203,97 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::Daemon {
+            bind,
+            config_dir,
+            socket,
+            allow_untrusted,
+            virtual_mic,
+            capture_system_audio,
+        } => {
+            run_daemon(DaemonConfig {
+                bind_addr: bind,
+                config_dir,
+                socket_path: socket,
+                allow_untrusted,
+                accept_virtual_mic: virtual_mic,
+                accept_capture_system_audio: capture_system_audio,
+            })
+            .await
+        }
+        Command::Status { socket, json } => {
+            let client = resolve_client(socket)?;
+            let status = client.status().map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("io-fabric daemon v{}", status.protocol_version);
+                println!("  Fingerprint: {}", status.local_fingerprint);
+                println!("  QUIC listen: {}", status.listen_addr);
+                println!(
+                    "  Local peer:  {} ({:?}, {} endpoint(s))",
+                    status.local_manifest.peer_id,
+                    status.local_manifest.os,
+                    status.local_manifest.endpoints.len()
+                );
+                println!("  Focused:     {}", status.focused_peer);
+                println!("  Trusted:     {} peer(s)", status.trusted_peers.len());
+                println!("  Live links:  {}", status.peers.len());
+                for p in &status.peers {
+                    println!(
+                        "    - {} ({}) {:?} rtt={:?}ms tx={} rx={}",
+                        p.peer_id, p.remote_addr, p.state, p.rtt_ms, p.tx_packets, p.rx_packets
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Trust {
+            label,
+            fingerprint,
+            addr,
+            socket,
+        } => {
+            let client = resolve_client(socket)?;
+            let msg = client
+                .trust_peer(TrustedPeerRecord {
+                    label,
+                    fingerprint,
+                    default_addr: addr,
+                })
+                .map_err(|e| e.to_string())?;
+            println!("{msg}");
+            Ok(())
+        }
+        Command::Connect {
+            peer,
+            addr,
+            socket,
+            audio,
+        } => {
+            let client = resolve_client(socket)?;
+            let peer_id = PeerId::new(peer).map_err(|e| e.to_string())?;
+            let msg = client
+                .connect_peer(PeerLinkSpec {
+                    peer_id,
+                    addr,
+                    pin: audio.pin,
+                    capture_system_audio: audio.capture_system_audio,
+                    system_audio_target: audio.system_audio_target,
+                    send_mic: audio.send_mic,
+                    mic_device: audio.mic_device,
+                    play_remote_audio: audio.play_remote_audio,
+                    out_device: audio.out_device,
+                    virtual_mic: audio.virtual_mic,
+                    gain_tenths_db: audio.gain_tenths_db,
+                })
+                .map_err(|e| e.to_string())?;
+            println!("{msg}");
+            Ok(())
+        }
         Command::Discover { peer, json } => {
             let manifest = discover_local_manifest(peer.as_deref()).map_err(|e| e.to_string())?;
             if json {
@@ -209,6 +355,14 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+    }
+}
+
+fn resolve_client(socket: Option<PathBuf>) -> Result<UnixFabricClient, String> {
+    match socket {
+        Some(path) => Ok(UnixFabricClient::new(path)),
+        None => UnixFabricClient::default_user()
+            .ok_or_else(|| "cannot resolve default io-fabric socket path".to_owned()),
     }
 }
 

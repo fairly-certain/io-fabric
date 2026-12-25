@@ -147,7 +147,49 @@ pub(crate) async fn run_patch(
     Ok(())
 }
 
+/// Live session stats snapshot reported periodically to callers (such as `io-fabric daemon`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SessionStats {
+    pub(crate) rtt_ms: u32,
+    pub(crate) tx_packets: u64,
+    pub(crate) rx_packets: u64,
+    pub(crate) audio: RingStats,
+    pub(crate) mic: RingStats,
+}
+
 async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Result<(), String> {
+    let mut tick_count = 0u64;
+    run_connected_session(conn, cfg, None, move |st| {
+        tick_count += 1;
+        if tick_count % 2 == 1 {
+            println!(
+                "live | rtt={}ms | tx={} pkts | rx={} pkts | audio_q={}f (ur={} ov={} dm={}) | mic_q={}f (ur={} dm={})",
+                st.rtt_ms,
+                st.tx_packets,
+                st.rx_packets,
+                st.audio.queued_frames,
+                st.audio.underruns,
+                st.audio.overruns,
+                st.audio.deadman_silenced,
+                st.mic.queued_frames,
+                st.mic.underruns,
+                st.mic.deadman_silenced,
+            );
+        }
+    })
+    .await
+}
+
+/// Run an already-established QUIC connection with optional external cancellation and live stats callback.
+pub(crate) async fn run_connected_session<F>(
+    conn: FabricConnection,
+    cfg: LivePatchConfig,
+    cancel: Option<Arc<AtomicBool>>,
+    mut on_stats: F,
+) -> Result<(), String>
+where
+    F: FnMut(SessionStats),
+{
     let start = Instant::now();
     let running = Arc::new(AtomicBool::new(true));
     let tx_packets = Arc::new(AtomicU64::new(0));
@@ -278,16 +320,17 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
         None
     };
 
-    let mut stat_tick = tokio::time::interval(Duration::from_secs(2));
+    let mut stat_tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = tokio::signal::ctrl_c(), if cancel.is_none() => {
                 println!("\nShutting down io-fabric session...");
                 break;
             }
             _ = stat_tick.tick() => {
-                if !running.load(Ordering::Acquire) {
-                    println!("Peer disconnected.");
+                if !running.load(Ordering::Acquire)
+                    || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+                {
                     break;
                 }
                 if let Some(limit) = deadline && start.elapsed() >= limit {
@@ -309,19 +352,13 @@ async fn run_duplex_session(conn: FabricConnection, cfg: LivePatchConfig) -> Res
                     }
                 };
                 let m_stats = mic_ring.lock().await.stats();
-                println!(
-                    "live | rtt={:?} | tx={} pkts | rx={} pkts | audio_q={}f (ur={} ov={} dm={}) | mic_q={}f (ur={} dm={})",
-                    conn.rtt(),
-                    tx_packets.load(Ordering::Relaxed),
-                    rx_packets.load(Ordering::Relaxed),
-                    s_stats.queued_frames,
-                    s_stats.underruns,
-                    s_stats.overruns,
-                    s_stats.deadman_silenced,
-                    m_stats.queued_frames,
-                    m_stats.underruns,
-                    m_stats.deadman_silenced,
-                );
+                on_stats(SessionStats {
+                    rtt_ms: conn.rtt().as_millis() as u32,
+                    tx_packets: tx_packets.load(Ordering::Relaxed),
+                    rx_packets: rx_packets.load(Ordering::Relaxed),
+                    audio: s_stats,
+                    mic: m_stats,
+                });
             }
         }
     }
