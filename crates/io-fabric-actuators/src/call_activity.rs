@@ -1040,7 +1040,10 @@ Source Output #43
         assert!(client_matches_ignored("HEX", "hex"));
         assert!(client_matches_ignored("anomaly.hex", "hex"));
         assert!(client_matches_ignored("com.kitlangton.Hex", "hex"));
-        assert!(client_matches_ignored("com.example.dictate", "com.example.dictate"));
+        assert!(client_matches_ignored(
+            "com.example.dictate",
+            "com.example.dictate"
+        ));
 
         // Must never match sloppy substrings or non-trailing segments.
         assert!(!client_matches_ignored("hexchat", "hex"));
