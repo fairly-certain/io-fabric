@@ -5,8 +5,16 @@ use io_fabric_protocol::{
     EndpointDirection, EndpointId, EndpointKind, OsKind, PeerId, ProtocolError,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read;
 use std::process::Command;
+use std::sync::OnceLock;
 use thiserror::Error;
+
+const MAX_HOSTNAME_FILE_BYTES: u64 = 256;
+
+static HOSTNAME_CACHE: OnceLock<String> = OnceLock::new();
 
 /// Errors returned while probing local OS audio or Bluetooth subsystems.
 #[derive(Debug, Error)]
@@ -19,14 +27,21 @@ pub enum DiscoverError {
     UnsupportedOs,
 }
 
-/// Probe the current machine and build a live [`CapabilityManifest`].
-pub fn discover_local_manifest(
-    peer_override: Option<&str>,
-) -> Result<CapabilityManifest, DiscoverError> {
-    let hostname = read_hostname();
-    let peer_raw = peer_override.unwrap_or(&hostname);
-    let peer_id = PeerId::new(sanitise_id(peer_raw))?;
+/// Raw audio device metadata collected from `CoreAudio` (`cpal`) on macOS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacOsAudioDevice {
+    pub name: String,
+    pub is_input: bool,
+    pub is_default: bool,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+}
 
+/// Enumerate live local audio input and output endpoints without Bluetooth discovery.
+///
+/// On macOS this queries `CoreAudio` in-process via `cpal` (no subprocesses).
+/// On Linux this runs `pactl` only (no `bluetoothctl`).
+pub fn discover_local_audio_endpoints() -> Result<Vec<EndpointDescriptor>, DiscoverError> {
     if cfg!(target_os = "linux") {
         let default_sink = run_cmd("pactl", &["get-default-sink"])
             .map(|s| s.trim().to_owned())
@@ -52,36 +67,141 @@ pub fn discover_local_manifest(
                 default_source.as_deref(),
             ));
         }
-
-        let bluetooth_devices = run_cmd("bluetoothctl", &["devices"]).map_or_default(|raw| {
-            let connected = run_cmd("bluetoothctl", &["devices", "Connected"]).unwrap_or_default();
-            parse_linux_bluetoothctl_devices(&raw, &connected)
-        });
-
-        Ok(CapabilityManifest {
-            peer_id,
-            hostname,
-            os: OsKind::Linux,
-            endpoints,
-            bluetooth_devices,
-        })
+        Ok(endpoints)
     } else if cfg!(target_os = "macos") {
-        let json = run_cmd("system_profiler", &["SPAudioDataType", "-json"]).unwrap_or_default();
-        let endpoints = if json.trim().is_empty() {
-            Vec::new()
-        } else {
-            parse_macos_spaudio_json(&json)?
-        };
-        Ok(CapabilityManifest {
-            peer_id,
-            hostname,
-            os: OsKind::MacOs,
-            endpoints,
-            bluetooth_devices: Vec::new(),
-        })
+        Ok(discover_macos_audio_endpoints())
     } else {
         Err(DiscoverError::UnsupportedOs)
     }
+}
+
+/// Discover local paired and connected Bluetooth devices.
+///
+/// On Linux this invokes `bluetoothctl`. On macOS this runs the slower
+/// `system_profiler SPBluetoothDataType -json` probe.
+pub fn discover_local_bluetooth_devices() -> Vec<BluetoothDeviceInfo> {
+    if cfg!(target_os = "linux") {
+        run_cmd("bluetoothctl", &["devices"]).map_or_default(|raw| {
+            let connected = run_cmd("bluetoothctl", &["devices", "Connected"]).unwrap_or_default();
+            parse_linux_bluetoothctl_devices(&raw, &connected)
+        })
+    } else if cfg!(target_os = "macos") {
+        let json =
+            run_cmd("system_profiler", &["SPBluetoothDataType", "-json"]).unwrap_or_default();
+        if json.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_macos_spbluetooth_json(&json).unwrap_or_default()
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// Probe the current machine on the fast path and build a live [`CapabilityManifest`].
+///
+/// On macOS this uses in-process `cpal` audio enumeration and leaves `bluetooth_devices`
+/// empty to avoid spawning slow `system_profiler` subprocesses. On Linux it also calls
+/// `bluetoothctl` to preserve existing `io-fabric discover` behaviour.
+pub fn discover_local_manifest(
+    peer_override: Option<&str>,
+) -> Result<CapabilityManifest, DiscoverError> {
+    let (peer_id, hostname, os) = local_peer_identity(peer_override)?;
+    let endpoints = discover_local_audio_endpoints()?;
+    let bluetooth_devices = if cfg!(target_os = "linux") {
+        discover_local_bluetooth_devices()
+    } else {
+        Vec::new()
+    };
+
+    Ok(CapabilityManifest {
+        peer_id,
+        hostname,
+        os,
+        endpoints,
+        bluetooth_devices,
+    })
+}
+
+/// Probe the current machine including slower Bluetooth discovery on all supported OSes.
+pub fn discover_local_manifest_full(
+    peer_override: Option<&str>,
+) -> Result<CapabilityManifest, DiscoverError> {
+    let (peer_id, hostname, os) = local_peer_identity(peer_override)?;
+    let endpoints = discover_local_audio_endpoints()?;
+    let bluetooth_devices = discover_local_bluetooth_devices();
+
+    Ok(CapabilityManifest {
+        peer_id,
+        hostname,
+        os,
+        endpoints,
+        bluetooth_devices,
+    })
+}
+
+/// Convert raw macOS `CoreAudio` device metadata into typed [`EndpointDescriptor`]s.
+///
+/// Sanitises names into stable IDs, disambiguates colliding IDs with `-2`, `-3`, … suffixes,
+/// and marks `"Plugged-In"` / `"IO Fabric"` endpoints as supporting virtual injection.
+pub fn build_macos_audio_endpoints(devices: &[MacOsAudioDevice]) -> Vec<EndpointDescriptor> {
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(devices.len());
+
+    for dev in devices {
+        let (kind, direction, suffix, codec) = if dev.is_input {
+            (
+                EndpointKind::AudioIn,
+                EndpointDirection::Source,
+                "in",
+                AudioCodec::Opus5ms,
+            )
+        } else {
+            (
+                EndpointKind::AudioOut,
+                EndpointDirection::Sink,
+                "out",
+                AudioCodec::Opus10ms,
+            )
+        };
+
+        let base_id = format!("{}-{suffix}", sanitise_id(&dev.name));
+        let candidate = if seen_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let mut n = 2usize;
+            loop {
+                let next = format!("{base_id}-{n}");
+                if seen_ids.insert(next.clone()) {
+                    break next;
+                }
+                n += 1;
+            }
+        };
+
+        let Ok(id) = EndpointId::new(candidate) else {
+            continue;
+        };
+
+        out.push(EndpointDescriptor {
+            id,
+            label: dev.name.clone(),
+            kind,
+            direction,
+            supports_virtual_injection: dev.name.contains("Plugged-In")
+                || dev.name.contains("IO Fabric"),
+            audio_format: Some(AudioFormat {
+                sample_rate_hz: dev.sample_rate_hz,
+                channels: dev.channels.clamp(1, 255) as u8,
+                codec,
+            }),
+            bluetooth_mac: None,
+            tags: Vec::new(),
+            is_default: dev.is_default,
+        });
+    }
+
+    out
 }
 
 /// Parse `pactl list short sinks` or `pactl list short sources` into typed [`EndpointDescriptor`]s.
@@ -236,6 +356,137 @@ pub fn parse_macos_spaudio_json(json_str: &str) -> Result<Vec<EndpointDescriptor
     Ok(out)
 }
 
+/// Parse `system_profiler SPBluetoothDataType -json` output into [`BluetoothDeviceInfo`] entries.
+pub fn parse_macos_spbluetooth_json(
+    json_str: &str,
+) -> Result<Vec<BluetoothDeviceInfo>, DiscoverError> {
+    let root: Value = serde_json::from_str(json_str)?;
+    let mut out = Vec::new();
+    let Some(groups) = root.get("SPBluetoothDataType").and_then(Value::as_array) else {
+        return Ok(out);
+    };
+
+    for group in groups {
+        for (key, connected) in [("device_connected", true), ("device_not_connected", false)] {
+            let Some(entries) = group.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for entry in entries {
+                let Some(obj) = entry.as_object() else {
+                    continue;
+                };
+                for (name, details) in obj {
+                    let Some(addr) = details
+                        .get("device_address")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    out.push(BluetoothDeviceInfo {
+                        connected,
+                        mac_address: addr.to_ascii_uppercase(),
+                        name: name.trim().to_owned(),
+                        multipoint: false,
+                        supports_a2dp: true,
+                        supports_hfp: true,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn local_peer_identity(
+    peer_override: Option<&str>,
+) -> Result<(PeerId, String, OsKind), DiscoverError> {
+    let os = if cfg!(target_os = "linux") {
+        OsKind::Linux
+    } else if cfg!(target_os = "macos") {
+        OsKind::MacOs
+    } else {
+        return Err(DiscoverError::UnsupportedOs);
+    };
+    let hostname = read_hostname();
+    let peer_raw = peer_override.unwrap_or(&hostname);
+    let peer_id = PeerId::new(sanitise_id(peer_raw))?;
+    Ok((peer_id, hostname, os))
+}
+
+#[cfg(target_os = "macos")]
+fn discover_macos_audio_endpoints() -> Vec<EndpointDescriptor> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+
+    let host = cpal::default_host();
+    let default_out_name = host
+        .default_output_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_owned()));
+    let default_in_name = host
+        .default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_owned()));
+
+    let mut devices = Vec::new();
+    let mut default_out_marked = false;
+    if let Ok(outputs) = host.output_devices() {
+        for dev in outputs {
+            let Ok(desc) = dev.description() else {
+                continue;
+            };
+            let name = desc.name().to_owned();
+            let (sample_rate_hz, channels) = dev
+                .default_output_config()
+                .map_or((48_000, 2), |cfg| (cfg.sample_rate(), cfg.channels()));
+            let is_default =
+                !default_out_marked && default_out_name.as_deref() == Some(name.as_str());
+            if is_default {
+                default_out_marked = true;
+            }
+            devices.push(MacOsAudioDevice {
+                name,
+                is_input: false,
+                is_default,
+                sample_rate_hz,
+                channels,
+            });
+        }
+    }
+
+    let mut default_in_marked = false;
+    if let Ok(inputs) = host.input_devices() {
+        for dev in inputs {
+            let Ok(desc) = dev.description() else {
+                continue;
+            };
+            let name = desc.name().to_owned();
+            let (sample_rate_hz, channels) = dev
+                .default_input_config()
+                .map_or((48_000, 1), |cfg| (cfg.sample_rate(), cfg.channels()));
+            let is_default =
+                !default_in_marked && default_in_name.as_deref() == Some(name.as_str());
+            if is_default {
+                default_in_marked = true;
+            }
+            devices.push(MacOsAudioDevice {
+                name,
+                is_input: true,
+                is_default,
+                sample_rate_hz,
+                channels,
+            });
+        }
+    }
+
+    build_macos_audio_endpoints(&devices)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn discover_macos_audio_endpoints() -> Vec<EndpointDescriptor> {
+    Vec::new()
+}
+
 fn parse_pactl_sample_spec(spec: &str, kind: &EndpointKind) -> AudioFormat {
     let mut channels = 2u8;
     let mut sample_rate_hz = 48_000u32;
@@ -276,10 +527,33 @@ fn extract_bluez_mac(device_name: &str) -> Option<String> {
 }
 
 fn read_hostname() -> String {
-    run_cmd("hostname", &[])
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local-peer".to_owned())
+    HOSTNAME_CACHE
+        .get_or_init(|| {
+            if let Ok(env_host) = std::env::var("HOSTNAME") {
+                let trimmed = env_host.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+            if let Some(file_host) = read_etc_hostname() {
+                return file_host;
+            }
+            run_cmd("hostname", &[])
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "local-peer".to_owned())
+        })
+        .clone()
+}
+
+fn read_etc_hostname() -> Option<String> {
+    let file = File::open("/etc/hostname").ok()?;
+    let mut buf = String::new();
+    file.take(MAX_HOSTNAME_FILE_BYTES)
+        .read_to_string(&mut buf)
+        .ok()?;
+    let trimmed = buf.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
@@ -364,5 +638,125 @@ mod tests {
         assert!(eps[0].bluetooth_mac.is_some());
         assert_eq!(eps[1].kind, EndpointKind::AudioIn);
         assert_eq!(eps[1].audio_format.unwrap().sample_rate_hz, 48_000);
+    }
+
+    #[test]
+    fn builds_macos_audio_endpoints_with_dedup_default_and_virtual_flag() {
+        let raw = vec![
+            MacOsAudioDevice {
+                name: "HUAWEI FreeBuds 7i".to_owned(),
+                is_input: false,
+                is_default: true,
+                sample_rate_hz: 44_100,
+                channels: 2,
+            },
+            MacOsAudioDevice {
+                name: "USB Headset".to_owned(),
+                is_input: false,
+                is_default: false,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            MacOsAudioDevice {
+                name: "USB Headset".to_owned(),
+                is_input: false,
+                is_default: false,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            MacOsAudioDevice {
+                name: "USB Headset!".to_owned(),
+                is_input: false,
+                is_default: false,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            MacOsAudioDevice {
+                name: "Plugged-In Virtual Mic".to_owned(),
+                is_input: true,
+                is_default: true,
+                sample_rate_hz: 48_000,
+                channels: 1,
+            },
+            MacOsAudioDevice {
+                name: "IO Fabric Sink".to_owned(),
+                is_input: false,
+                is_default: false,
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+        ];
+
+        let eps = build_macos_audio_endpoints(&raw);
+        assert_eq!(eps.len(), 6);
+
+        assert_eq!(eps[0].id.as_str(), "huawei-freebuds-7i-out");
+        assert!(eps[0].is_default);
+        assert!(!eps[0].supports_virtual_injection);
+        assert_eq!(eps[0].kind, EndpointKind::AudioOut);
+        assert_eq!(eps[0].direction, EndpointDirection::Sink);
+        let fmt0 = eps[0].audio_format.unwrap();
+        assert_eq!(fmt0.sample_rate_hz, 44_100);
+        assert_eq!(fmt0.channels, 2);
+        assert_eq!(fmt0.codec, AudioCodec::Opus10ms);
+
+        assert_eq!(eps[1].id.as_str(), "usb-headset-out");
+        assert_eq!(eps[2].id.as_str(), "usb-headset-out-2");
+        assert_eq!(eps[3].id.as_str(), "usb-headset-out-3");
+
+        assert_eq!(eps[4].id.as_str(), "plugged-in-virtual-mic-in");
+        assert!(eps[4].is_default);
+        assert!(eps[4].supports_virtual_injection);
+        assert_eq!(eps[4].kind, EndpointKind::AudioIn);
+        assert_eq!(eps[4].direction, EndpointDirection::Source);
+        assert_eq!(eps[4].audio_format.unwrap().codec, AudioCodec::Opus5ms);
+
+        assert_eq!(eps[5].id.as_str(), "io-fabric-sink-out");
+        assert!(eps[5].supports_virtual_injection);
+    }
+
+    #[test]
+    fn parses_macos_spbluetooth_json_connected_and_paired() {
+        let fixture = r#"{
+            "SPBluetoothDataType": [{
+                "device_connected": [
+                    {
+                        "HUAWEI FreeBuds 7i": {
+                            "device_address": "aa:bb:cc:dd:ee:01",
+                            "device_minorType": "Headphones"
+                        }
+                    }
+                ],
+                "device_not_connected": [
+                    {
+                        "AirPods Pro": {
+                            "device_address": "11:22:33:44:55:66"
+                        }
+                    },
+                    {
+                        "Broken Entry": {}
+                    }
+                ]
+            }]
+        }"#;
+
+        let bt = parse_macos_spbluetooth_json(fixture).unwrap();
+        assert_eq!(bt.len(), 2);
+        assert!(bt[0].connected);
+        assert_eq!(bt[0].name, "HUAWEI FreeBuds 7i");
+        assert_eq!(bt[0].mac_address, "AA:BB:CC:DD:EE:01");
+        assert!(!bt[1].connected);
+        assert_eq!(bt[1].name, "AirPods Pro");
+        assert_eq!(bt[1].mac_address, "11:22:33:44:55:66");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn discover_local_audio_endpoints_succeeds_on_supported_host() {
+        let eps = discover_local_audio_endpoints();
+        assert!(
+            eps.is_ok(),
+            "expected Ok from local audio discovery: {eps:?}"
+        );
     }
 }

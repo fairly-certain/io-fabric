@@ -6,9 +6,15 @@
 //! - Periodic & on-demand hot-plug peripheral discovery
 
 use crate::live::{LivePatchConfig, run_connected_session};
-use io_fabric_actuators::discover_local_manifest;
+use io_fabric_actuators::discover_local_manifest_full;
+#[cfg(target_os = "linux")]
+use io_fabric_actuators::{AudioWatchEvent, LinuxAudioWatcher};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use io_fabric_actuators::{discover_local_audio_endpoints, discover_local_bluetooth_devices};
 use io_fabric_arbiter::LeaseArbiter;
 use io_fabric_client::default_socket_path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use io_fabric_protocol::{BluetoothDeviceInfo, EndpointDescriptor};
 use io_fabric_protocol::{
     CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus, IPC_PROTOCOL_VERSION,
     MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot, PeerLinkSpec, PeerLinkState,
@@ -79,11 +85,21 @@ impl DaemonState {
         }
     }
 
-    fn refresh_local_manifest(&mut self) {
-        if let Ok(manifest) = discover_local_manifest(None) {
-            self.arbiter.register_manifest(manifest.clone());
-            self.local_manifest = manifest;
-        }
+    fn apply_local_manifest(&mut self, manifest: CapabilityManifest) {
+        self.arbiter.register_manifest(manifest.clone());
+        self.local_manifest = manifest;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn apply_local_audio_endpoints(&mut self, endpoints: Vec<EndpointDescriptor>) {
+        self.local_manifest.endpoints = endpoints;
+        self.arbiter.register_manifest(self.local_manifest.clone());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn apply_local_bluetooth_devices(&mut self, bluetooth_devices: Vec<BluetoothDeviceInfo>) {
+        self.local_manifest.bluetooth_devices = bluetooth_devices;
+        self.arbiter.register_manifest(self.local_manifest.clone());
     }
 
     fn sync_allowlist(&self) {
@@ -138,17 +154,21 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
 
     let (listener, _socket_guard) = bind_private_unix_socket(&socket_path)?;
 
-    let local_manifest = discover_local_manifest(None).unwrap_or_else(|_| CapabilityManifest {
-        peer_id: PeerId::new("local-peer").expect("valid peer"),
-        hostname: "local-peer".to_owned(),
-        os: if cfg!(target_os = "macos") {
-            OsKind::MacOs
-        } else {
-            OsKind::Linux
-        },
-        endpoints: Vec::new(),
-        bluetooth_devices: Vec::new(),
-    });
+    let local_manifest = tokio::task::spawn_blocking(|| discover_local_manifest_full(None))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| CapabilityManifest {
+            peer_id: PeerId::new("local-peer").expect("valid peer"),
+            hostname: "local-peer".to_owned(),
+            os: if cfg!(target_os = "macos") {
+                OsKind::MacOs
+            } else {
+                OsKind::Linux
+            },
+            endpoints: Vec::new(),
+            bluetooth_devices: Vec::new(),
+        });
     let mut arbiter = LeaseArbiter::new(local_manifest.peer_id.clone());
     arbiter.register_manifest(local_manifest.clone());
 
@@ -171,16 +191,9 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     println!("  Fingerprint: {local_fp}");
     println!("  Config dir:  {}", config_dir.display());
 
-    // 1. Hot-plug local device watcher (every 5 s).
-    let watch_state = Arc::clone(&state);
-    let watch_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            watch_state.lock().await.refresh_local_manifest();
-        }
-    });
+    // 1. Event-driven / off-lock hot-plug local device watcher.
+    let (watch_stop_tx, watch_stop_rx) = tokio::sync::oneshot::channel();
+    let mut watch_task = spawn_local_device_watcher(Arc::clone(&state), watch_stop_rx);
 
     // 2. Incoming QUIC peer acceptor loop.
     let accept_quic = Arc::clone(&quic);
@@ -221,7 +234,14 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         }
     }
 
-    watch_task.abort();
+    shutdown.notify_waiters();
+    let _ = watch_stop_tx.send(());
+    if tokio::time::timeout(Duration::from_secs(3), &mut watch_task)
+        .await
+        .is_err()
+    {
+        watch_task.abort();
+    }
     accept_task.abort();
     {
         let mut guard = state.lock().await;
@@ -528,10 +548,10 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -
             }
         }
         DaemonRequest::RefreshDevices => {
-            let mut guard = state.lock().await;
-            guard.refresh_local_manifest();
+            refresh_full_manifest_off_lock(state).await;
+            let status = state.lock().await.snapshot();
             DaemonResponse::Status {
-                status: Box::new(guard.snapshot()),
+                status: Box::new(status),
             }
         }
         DaemonRequest::ConnectPeer { spec } => {
@@ -713,6 +733,110 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -
     }
 }
 
+async fn refresh_full_manifest_off_lock(state: &Arc<Mutex<DaemonState>>) {
+    if let Ok(Ok(manifest)) =
+        tokio::task::spawn_blocking(|| discover_local_manifest_full(None)).await
+    {
+        state.lock().await.apply_local_manifest(manifest);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn refresh_audio_off_lock(state: &Arc<Mutex<DaemonState>>) {
+    if let Ok(Ok(endpoints)) = tokio::task::spawn_blocking(discover_local_audio_endpoints).await {
+        state.lock().await.apply_local_audio_endpoints(endpoints);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn refresh_bluetooth_off_lock(state: &Arc<Mutex<DaemonState>>) {
+    if let Ok(bt_devices) = tokio::task::spawn_blocking(discover_local_bluetooth_devices).await {
+        state.lock().await.apply_local_bluetooth_devices(bt_devices);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_local_device_watcher(
+    state: Arc<Mutex<DaemonState>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut watcher = LinuxAudioWatcher::spawn_default();
+        let mut bt_tick = tokio::time::interval(Duration::from_secs(60));
+        bt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        bt_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => {
+                    watcher.shutdown().await;
+                    break;
+                }
+                ev = watcher.recv() => {
+                    match ev {
+                        Some(AudioWatchEvent::TopologyChanged | AudioWatchEvent::FallbackTick) => {
+                            refresh_audio_off_lock(&state).await;
+                        }
+                        None => break,
+                    }
+                }
+                _ = bt_tick.tick() => {
+                    refresh_bluetooth_off_lock(&state).await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_local_device_watcher(
+    state: Arc<Mutex<DaemonState>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut audio_tick = tokio::time::interval(Duration::from_secs(5));
+        audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        audio_tick.tick().await;
+
+        let mut bt_tick = tokio::time::interval(Duration::from_secs(60));
+        bt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        bt_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = audio_tick.tick() => {
+                    refresh_audio_off_lock(&state).await;
+                }
+                _ = bt_tick.tick() => {
+                    refresh_bluetooth_off_lock(&state).await;
+                }
+            }
+        }
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn spawn_local_device_watcher(
+    state: Arc<Mutex<DaemonState>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = tick.tick() => {
+                    refresh_full_manifest_off_lock(&state).await;
+                }
+            }
+        }
+    })
+}
+
 fn bind_private_unix_socket(path: &Path) -> Result<(UnixListener, SocketCleanupGuard), String> {
     let parent = path
         .parent()
@@ -826,6 +950,14 @@ mod tests {
                     policy: RoutingPolicy::FollowFocusUnlessBusy,
                 })
                 .unwrap();
+                let refreshed = c.call(&DaemonRequest::RefreshDevices).unwrap();
+                match refreshed {
+                    DaemonResponse::Status { status } => {
+                        assert_eq!(status.protocol_version, IPC_PROTOCOL_VERSION);
+                        assert_eq!(status.local_fingerprint.len(), 64);
+                    }
+                    other => panic!("expected Status from RefreshDevices, got {other:?}"),
+                }
                 let updated = c.status().unwrap();
                 assert_eq!(updated.trusted_peers.len(), 1);
                 assert_eq!(updated.rules.len(), 1);
