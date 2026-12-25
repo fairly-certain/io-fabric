@@ -435,6 +435,12 @@ impl FabricConnection {
         self.conn.rtt()
     }
 
+    /// Current negotiated maximum QUIC RFC 9221 datagram payload size in bytes, if enabled.
+    #[must_use]
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
     /// Send an unreliable low-latency `IOA1` audio datagram.
     pub fn send_audio_frame(&self, frame: &AudioFrame) -> Result<(), TransportError> {
         let encoded = frame.encode()?;
