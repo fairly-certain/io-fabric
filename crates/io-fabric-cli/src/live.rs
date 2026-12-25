@@ -24,6 +24,51 @@ use tokio::sync::Notify;
 pub(crate) const TRACK_SYSTEM_AUDIO: u32 = 1;
 pub(crate) const TRACK_MIC_UPLINK: u32 = 2;
 
+/// Default initial advertised output latency in milliseconds for the Linux virtual headphone sink.
+pub(crate) const DEFAULT_REPORTED_LATENCY_MS: u32 = 240;
+
+/// Lock-free + instant-notify advertised latency handle shared between control-stream
+/// `LinkFeedback` telemetry and the Linux virtual headphone sink sender task.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveReportedLatency {
+    latency_ms: Arc<AtomicU32>,
+    changed: Arc<Notify>,
+}
+
+impl LiveReportedLatency {
+    pub(crate) fn new(initial_ms: u32) -> Self {
+        Self {
+            latency_ms: Arc::new(AtomicU32::new(initial_ms)),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(crate) fn get(&self) -> u32 {
+        self.latency_ms.load(Ordering::Acquire)
+    }
+
+    /// Update the advertised latency in milliseconds, notifying waiters only when changed.
+    pub(crate) fn set(&self, latency_ms: u32) {
+        let prev = self.latency_ms.swap(latency_ms, Ordering::AcqRel);
+        if prev != latency_ms {
+            self.changed.notify_waiters();
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn notified(&self) {
+        self.changed.notified().await;
+    }
+}
+
+/// Apply refined remote output latency (ms) to the live virtual headphone sink handle.
+/// Track 4B plugs remote output latency from `ControlMessage::LinkFeedback` directly into
+/// `apply_remote_output_latency(&live_latency_ctrl, remote_output_latency_ms)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_remote_output_latency(handle: &LiveReportedLatency, latency_ms: u32) {
+    handle.set(latency_ms);
+}
+
 /// Lock-free + instant-notify live gain handle shared between `io-fabric daemon` and a running
 /// [`run_connected_session`], allowing focus-coupled ducking and explicit `SetTrackGain` updates
 /// without dropping or reconnecting QUIC.
@@ -133,6 +178,12 @@ pub(crate) struct LivePatchConfig {
     pub(crate) out_device: Option<String>,
     /// Expose incoming mono track 2 as a zero-root virtual microphone (`PipeWire` on Linux).
     pub(crate) virtual_mic: bool,
+    /// Expose a latency-compensated Linux `PipeWire` virtual headphone sink (`"IO Fabric Headphones"`).
+    pub(crate) virtual_headphones: bool,
+    /// Initial advertised output latency in milliseconds for the virtual headphone sink.
+    pub(crate) reported_latency_ms: u32,
+    /// Optional lock-free live latency handle refined by remote `LinkFeedback` telemetry.
+    pub(crate) live_reported_latency: Option<LiveReportedLatency>,
     /// Optional gain/ducking in tenths of a dB for incoming remote audio (0 = unity, -60 = -6 dB).
     pub(crate) remote_audio_gain_tenths_db: i16,
     /// Optional lock-free live gain handle for zero-reconnect ducking and `SetTrackGain` updates.
@@ -523,6 +574,10 @@ where
         .remote_latency_ms
         .clone()
         .unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
+    let live_reported_latency = cfg
+        .live_reported_latency
+        .clone()
+        .unwrap_or_else(|| LiveReportedLatency::new(cfg.reported_latency_ms));
 
     #[cfg(target_os = "macos")]
     let mac_playback = if cfg.play_remote_audio {
@@ -830,6 +885,7 @@ where
         let live_profile_ctrl = live_profile.clone();
         let adaptive_cfg = cfg.adaptive_config.unwrap_or_default();
         let live_gain_ctrl = live_gain.clone();
+        let live_latency_ctrl = live_reported_latency.clone();
         tasks.push(tokio::spawn(async move {
             let mut controller = AdaptiveLinkController::new(adaptive_cfg);
             while running_ctrl.load(Ordering::Acquire) {
@@ -854,6 +910,9 @@ where
                             effective_rtt,
                         );
                         remote_lat_ctrl.store(total_lat_ms, Ordering::Release);
+                        if total_lat_ms > 0 {
+                            apply_remote_output_latency(&live_latency_ctrl, total_lat_ms);
+                        }
                         if let Some(lp) = &live_profile_ctrl {
                             let decision = controller.update(LinkTelemetrySample {
                                 now_ms: start.elapsed().as_millis() as u64,
@@ -910,12 +969,14 @@ where
         spawn_platform_senders(
             &conn,
             &cfg,
+            &live_reported_latency,
             &running,
             &tx_packets,
             &dtx_suppressed,
             live_profile.as_ref(),
             &mut tasks,
-        )?;
+        )
+        .await?;
     }
 
     // 4. Stats reporter + TTL / Ctrl-C wait.
@@ -1042,18 +1103,94 @@ fn deliver_ordered_to_mac_playback(
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_platform_senders(
+#[allow(clippy::too_many_arguments)]
+async fn spawn_platform_senders(
     conn: &FabricConnection,
     cfg: &LivePatchConfig,
+    live_reported_latency: &LiveReportedLatency,
     running: &Arc<AtomicBool>,
     tx_packets: &Arc<AtomicU64>,
     dtx_suppressed: &Arc<AtomicU64>,
     live_profile: Option<&LiveLinkProfile>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
-    use io_fabric_audio::linux::LinuxAudioCapture;
+    use io_fabric_audio::linux::{
+        DEFAULT_VIRTUAL_SINK_DESCRIPTION, DEFAULT_VIRTUAL_SINK_NODE_NAME, LinuxAudioCapture,
+        LinuxVirtualSink,
+    };
 
-    if cfg.capture_system_audio {
+    if cfg.virtual_headphones {
+        let initial_latency_ms = live_reported_latency.get();
+        let mut sink = LinuxVirtualSink::spawn(
+            DEFAULT_VIRTUAL_SINK_NODE_NAME,
+            DEFAULT_VIRTUAL_SINK_DESCRIPTION,
+            DEFAULT_SAMPLE_RATE_HZ,
+            2,
+            initial_latency_ms,
+        )
+        .await
+        .map_err(|e| format!("failed to spawn PipeWire virtual headphone sink: {e}"))?;
+        println!(
+            "Created PipeWire virtual headphone sink: {} (\"{}\") advertising {} ms latency ({:?})",
+            sink.node_name(),
+            DEFAULT_VIRTUAL_SINK_DESCRIPTION,
+            sink.reported_latency_ms(),
+            sink.backend(),
+        );
+        let sink_latency = sink.latency_control();
+        let conn_tx = conn.clone();
+        let running_tx = Arc::clone(running);
+        let tx_count = Arc::clone(tx_packets);
+        let dtx_count = Arc::clone(dtx_suppressed);
+        let sender_profile = live_profile.cloned();
+        let codec = cfg.codec;
+        let dtx = cfg.dtx;
+        let fec = cfg.fec;
+        tasks.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2 * 2]; // 5 ms stereo S16LE = 960 B
+            let mut sender =
+                AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec, sender_profile);
+            while running_tx.load(Ordering::Acquire) {
+                if sink.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                sender.send_s16le(&conn_tx, &buf, &tx_count, &dtx_count);
+            }
+            sink.close().await;
+        }));
+
+        // Apply dynamic remote output latency updates on a dedicated task so
+        // `sink.read_exact` is never cancelled mid-frame and updates take effect
+        // immediately even while the virtual sink is idle.
+        let live_latency = live_reported_latency.clone();
+        let running_lat = Arc::clone(running);
+        tasks.push(tokio::spawn(async move {
+            let mut last_latency = initial_latency_ms;
+            while running_lat.load(Ordering::Acquire) {
+                let waiter = live_latency.changed.notified();
+                tokio::pin!(waiter);
+                waiter.as_mut().enable();
+                let current = live_latency.get();
+                if current != last_latency {
+                    let ctrl = sink_latency.clone();
+                    match tokio::task::spawn_blocking(move || ctrl.set_reported_latency_ms(current))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => eprintln!(
+                            "warning: failed to update virtual sink reported latency to {current} ms: {err}"
+                        ),
+                        Err(err) => eprintln!(
+                            "warning: virtual sink latency update task failed: {err}"
+                        ),
+                    }
+                    last_latency = current;
+                    continue;
+                }
+                waiter.await;
+            }
+        }));
+    } else if cfg.capture_system_audio {
         let mut cap = LinuxAudioCapture::spawn(
             cfg.system_audio_target.as_deref(),
             true,
@@ -1110,9 +1247,11 @@ fn spawn_platform_senders(
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_platform_senders(
+#[allow(clippy::too_many_arguments, clippy::unused_async)]
+async fn spawn_platform_senders(
     conn: &FabricConnection,
     cfg: &LivePatchConfig,
+    _live_reported_latency: &LiveReportedLatency,
     running: &Arc<AtomicBool>,
     tx_packets: &Arc<AtomicU64>,
     dtx_suppressed: &Arc<AtomicU64>,
@@ -1120,6 +1259,10 @@ fn spawn_platform_senders(
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     use io_fabric_audio::macos::MacAudioCapture;
+
+    if cfg.virtual_headphones {
+        println!("Note: --virtual-headphones is a Linux PipeWire feature and is ignored on macOS.");
+    }
 
     if cfg.send_mic {
         let mut cap = MacAudioCapture::start(
@@ -1210,9 +1353,11 @@ fn spawn_platform_senders(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn spawn_platform_senders(
+#[allow(clippy::too_many_arguments, clippy::unused_async)]
+async fn spawn_platform_senders(
     _conn: &FabricConnection,
     _cfg: &LivePatchConfig,
+    _live_reported_latency: &LiveReportedLatency,
     _running: &Arc<AtomicBool>,
     _tx_packets: &Arc<AtomicU64>,
     _dtx_suppressed: &Arc<AtomicU64>,
@@ -1360,6 +1505,35 @@ mod tests {
         assert_eq!(waiter.await.expect("waiter task succeeded"), -60);
     }
 
+    #[tokio::test]
+    async fn live_reported_latency_deduplicates_and_notifies_on_change() {
+        let latency = LiveReportedLatency::new(DEFAULT_REPORTED_LATENCY_MS);
+        assert_eq!(latency.get(), 240);
+
+        // Unchanged set must not wake waiters.
+        let reader_same = latency.clone();
+        let waiter_same = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_millis(40), reader_same.notified()).await
+        });
+        tokio::task::yield_now().await;
+        latency.set(240);
+        assert!(
+            waiter_same.await.expect("join same").is_err(),
+            "unchanged latency must not notify waiters"
+        );
+
+        // Changed set wakes waiters immediately and updates value.
+        let reader = latency.clone();
+        let waiter = tokio::spawn(async move {
+            reader.notified().await;
+            reader.get()
+        });
+        tokio::task::yield_now().await;
+        apply_remote_output_latency(&latency, 185);
+        assert_eq!(latency.get(), 185);
+        assert_eq!(waiter.await.expect("waiter task succeeded"), 185);
+    }
+
     #[test]
     fn live_link_profile_roundtrips_and_formats_display_names() {
         let lp = LiveLinkProfile::new(LinkProfile::LanPcm);
@@ -1473,6 +1647,9 @@ mod tests {
             play_remote_audio: false,
             out_device: None,
             virtual_mic: false,
+            virtual_headphones: false,
+            reported_latency_ms: DEFAULT_REPORTED_LATENCY_MS,
+            live_reported_latency: None,
             remote_audio_gain_tenths_db: 0,
             live_gain: None,
             remote_latency_ms: Some(Arc::clone(&remote_lat)),

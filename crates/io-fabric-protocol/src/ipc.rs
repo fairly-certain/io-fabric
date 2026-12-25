@@ -21,6 +21,11 @@ pub struct TrustedPeerRecord {
     pub default_addr: Option<String>,
 }
 
+/// Default initial advertised output latency (in milliseconds) for the virtual headphone sink.
+const fn default_reported_latency_ms() -> u32 {
+    240
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -49,6 +54,13 @@ pub struct PeerLinkSpec {
     pub out_device: Option<String>,
     #[serde(default)]
     pub virtual_mic: bool,
+    /// Expose a latency-compensated Linux `PipeWire` virtual headphone sink (`"IO Fabric Headphones"`).
+    #[serde(default)]
+    pub virtual_headphones: bool,
+    /// Initial advertised output latency in milliseconds for the virtual headphone sink
+    /// before remote `LinkFeedback` telemetry refines it (default: 240 ms).
+    #[serde(default = "default_reported_latency_ms")]
+    pub reported_latency_ms: u32,
     /// Gain/ducking in tenths of a dB (`0` = unity, `-60` = `-6.0 dB`).
     #[serde(default)]
     pub gain_tenths_db: i16,
@@ -206,6 +218,8 @@ mod tests {
 
         let spec: PeerLinkSpec = serde_json::from_str(legacy).unwrap();
         assert_eq!(spec.peer_id.as_str(), "mac");
+        assert!(!spec.virtual_headphones);
+        assert_eq!(spec.reported_latency_ms, 240);
         assert!(!spec.fec);
         assert!(spec.adaptive);
     }
@@ -252,6 +266,8 @@ mod tests {
             play_remote_audio: true,
             out_device: None,
             virtual_mic: false,
+            virtual_headphones: true,
+            reported_latency_ms: 185,
             gain_tenths_db: 0,
             dtx: true,
             codec: Some(AudioCodec::PcmS16Le),
@@ -261,6 +277,8 @@ mod tests {
         let spec_json = serde_json::to_string(&spec).unwrap();
         let spec_back: PeerLinkSpec = serde_json::from_str(&spec_json).unwrap();
         assert_eq!(spec_back, spec);
+        assert!(spec_back.virtual_headphones);
+        assert_eq!(spec_back.reported_latency_ms, 185);
         assert!(spec_back.fec);
         assert!(!spec_back.adaptive);
 
