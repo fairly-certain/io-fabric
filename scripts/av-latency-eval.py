@@ -964,35 +964,58 @@ def _ssh_cmd(mac_host: str, remote_command: str) -> list[str]:
     ]
 
 
-def ssh_clock_sync(mac_host: str, n_samples: int = 7) -> ClockSyncResult:
-    """7-sample SSH RTT midpoint clock offset probe against mac_host."""
-    remote_cmd = """perl -MTime::HiRes=time -e 'printf "%.0f\\n", time()*1e9'"""
+def ssh_clock_sync(mac_host: str, n_samples: int = 10) -> ClockSyncResult:
+    """Persistent single-connection SSH RTT midpoint clock offset probe against mac_host."""
+    remote_cmd = (
+        r"""perl -MTime::HiRes=time -e '$|=1; while(<STDIN>){ printf "%.0f\n", time()*1e9 }'"""
+    )
+    proc = subprocess.Popen(
+        _ssh_cmd(mac_host, remote_cmd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     samples: list[dict[str, float]] = []
-    for idx in range(n_samples):
-        t0_ns = time.time_ns()
-        proc = _run_checked(
-            _ssh_cmd(mac_host, remote_cmd),
-            timeout_s=10.0,
-            desc=f"SSH clock sync probe {idx + 1}/{n_samples}",
-        )
-        t1_ns = time.time_ns()
-        raw = proc.stdout.strip()
-        if not re.fullmatch(r"\d+", raw):
-            raise RuntimeError(f"Unexpected clock sync output from {mac_host}: {raw!r}")
-        t_mac_ns = int(raw)
-        rtt_ms = (t1_ns - t0_ns) / 1e6
-        midpoint_linux_ms = (t0_ns + t1_ns) / 2e6
-        offset_ms = (t_mac_ns / 1e6) - midpoint_linux_ms
-        samples.append(
-            {
-                "sample": float(idx + 1),
-                "t0_ms": t0_ns / 1e6,
-                "t_mac_ms": t_mac_ns / 1e6,
-                "t1_ms": t1_ns / 1e6,
-                "rtt_ms": rtt_ms,
-                "offset_ms": offset_ms,
-            }
-        )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        # Warm up the persistent SSH channel with one discarded handshake ping.
+        proc.stdin.write("w\n")
+        proc.stdin.flush()
+        warm = proc.stdout.readline().strip()
+        if not re.fullmatch(r"\d+", warm):
+            stderr_tail = (proc.stderr.read() if proc.stderr else "").strip()
+            raise RuntimeError(
+                f"Unexpected clock sync warmup output from {mac_host}: {warm!r} ({stderr_tail})"
+            )
+
+        for idx in range(n_samples):
+            t0_ns = time.time_ns()
+            proc.stdin.write("p\n")
+            proc.stdin.flush()
+            raw = proc.stdout.readline().strip()
+            t1_ns = time.time_ns()
+            if not re.fullmatch(r"\d+", raw):
+                raise RuntimeError(f"Unexpected clock sync output from {mac_host}: {raw!r}")
+            t_mac_ns = int(raw)
+            rtt_ms = (t1_ns - t0_ns) / 1e6
+            midpoint_linux_ms = (t0_ns + t1_ns) / 2e6
+            offset_ms = (t_mac_ns / 1e6) - midpoint_linux_ms
+            samples.append(
+                {
+                    "sample": float(idx + 1),
+                    "t0_ms": t0_ns / 1e6,
+                    "t_mac_ms": t_mac_ns / 1e6,
+                    "t1_ms": t1_ns / 1e6,
+                    "rtt_ms": rtt_ms,
+                    "offset_ms": offset_ms,
+                }
+            )
+        proc.stdin.close()
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            _terminate_proc(proc)
 
     best = min(samples, key=lambda s: s["rtt_ms"])
     rtts = [s["rtt_ms"] for s in samples]
