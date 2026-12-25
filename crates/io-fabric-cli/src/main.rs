@@ -5,9 +5,11 @@
 
 mod bench;
 mod bench_live;
+mod capture_wav;
 mod daemon;
 mod live;
 
+use capture_wav::{CaptureWavConfig, DEFAULT_CAPTURE_DURATION_MS, run_capture_wav};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use daemon::{DaemonConfig, run_daemon};
 use io_fabric_actuators::{discover_local_manifest, plan_bluetooth_swap};
@@ -281,6 +283,24 @@ enum Command {
         #[arg(long, default_value_t = bench_live::DEFAULT_LIVE_BURST)]
         burst: usize,
     },
+    /// Capture local mic or system audio directly into a 48 kHz 16-bit PCM WAV file.
+    CaptureWav {
+        /// Output WAV file path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Capture duration in milliseconds (1..=600000).
+        #[arg(long, default_value_t = DEFAULT_CAPTURE_DURATION_MS)]
+        duration_ms: u64,
+        /// Optional mic device substring or system-audio target name.
+        #[arg(long)]
+        device: Option<String>,
+        /// Capture system audio monitor / Process Tap stereo 48 kHz instead of mono mic.
+        #[arg(long)]
+        system_audio: bool,
+        /// Emit a single JSON summary object on stdout at completion.
+        #[arg(long)]
+        json: bool,
+    },
     /// Simulate a 3-device desk (Linux <-> Mac with `FreeBuds` 7i <-> iPad) across all 3 handoff tiers.
     Sim {
         /// Emit structured JSON snapshots instead of human-readable summary.
@@ -551,6 +571,22 @@ async fn run(cli: Cli) -> Result<(), String> {
             } else {
                 bench::run_bench(json, duration_ms).await
             }
+        }
+        Command::CaptureWav {
+            out,
+            duration_ms,
+            device,
+            system_audio,
+            json,
+        } => {
+            run_capture_wav(CaptureWavConfig {
+                out,
+                duration_ms,
+                device,
+                system_audio,
+                json,
+            })
+            .await
         }
         Command::Sim { json } => run_desk_sim(json),
         Command::BtPlan {
@@ -1151,6 +1187,58 @@ mod tests {
                 assert_eq!(burst, 100);
             }
             other => panic!("expected Command::Bench, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_capture_wav_command() {
+        let default_cli = Cli::try_parse_from(["io-fabric", "capture-wav", "--out", "/tmp/a.wav"])
+            .expect("parse capture-wav defaults");
+        match default_cli.command {
+            Command::CaptureWav {
+                out,
+                duration_ms,
+                device,
+                system_audio,
+                json,
+            } => {
+                assert_eq!(out, PathBuf::from("/tmp/a.wav"));
+                assert_eq!(duration_ms, DEFAULT_CAPTURE_DURATION_MS);
+                assert!(device.is_none());
+                assert!(!system_audio);
+                assert!(!json);
+            }
+            other => panic!("expected Command::CaptureWav, got {other:?}"),
+        }
+
+        let full_cli = Cli::try_parse_from([
+            "io-fabric",
+            "capture-wav",
+            "--out",
+            "/tmp/sys.wav",
+            "--duration-ms",
+            "1500",
+            "--device",
+            "OBSBOT",
+            "--system-audio",
+            "--json",
+        ])
+        .expect("parse capture-wav full flags");
+        match full_cli.command {
+            Command::CaptureWav {
+                out,
+                duration_ms,
+                device,
+                system_audio,
+                json,
+            } => {
+                assert_eq!(out, PathBuf::from("/tmp/sys.wav"));
+                assert_eq!(duration_ms, 1_500);
+                assert_eq!(device.as_deref(), Some("OBSBOT"));
+                assert!(system_audio);
+                assert!(json);
+            }
+            other => panic!("expected Command::CaptureWav, got {other:?}"),
         }
     }
 }
