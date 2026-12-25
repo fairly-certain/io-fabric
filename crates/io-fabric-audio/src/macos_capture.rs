@@ -100,6 +100,26 @@ impl<'a> StereoBufferView<'a> {
     }
 }
 
+/// Resolve the actual capture sample rate delivered to the Process Tap `IOProc`.
+///
+/// When the private aggregate device clocks off the system default output device (for example a
+/// 44,100 Hz Bluetooth A2DP headset), `AudioDeviceIOProc` callbacks run at the aggregate device's
+/// nominal sample rate even when `kAudioTapPropertyFormat` still reports 48,000 Hz. Prefer the
+/// aggregate device's nominal sample rate first so the resampler never emits pitch-shifted audio.
+pub(crate) fn resolve_tap_source_sample_rate_hz(
+    aggregate_rate_hz: Option<u32>,
+    tap_asbd_rate_hz: f64,
+    target_rate_hz: u32,
+) -> u32 {
+    if let Some(rate) = aggregate_rate_hz.filter(|&r| r >= 8_000) {
+        return rate;
+    }
+    if tap_asbd_rate_hz.is_finite() && tap_asbd_rate_hz >= 8_000.0 {
+        return tap_asbd_rate_hz.round() as u32;
+    }
+    target_rate_hz
+}
+
 /// Pure-Rust continuous-phase linear resampler converting `f32` stereo capture callbacks into
 /// fixed-size interleaved `S16LE` packets (for example 240 frames = 960 bytes at 48 kHz).
 #[derive(Debug)]
@@ -254,7 +274,7 @@ impl MacOsSystemAudioCapture {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod ffi {
-    use super::{StereoBufferView, StereoCaptureResampler};
+    use super::{StereoBufferView, StereoCaptureResampler, resolve_tap_source_sample_rate_hz};
     use crate::AudioError;
     use objc2::AnyThread;
     use objc2::rc::Retained;
@@ -454,12 +474,11 @@ mod ffi {
             )));
         }
 
-        let source_sample_rate_hz =
-            if tap_asbd.mSampleRate.is_finite() && tap_asbd.mSampleRate >= 8_000.0 {
-                tap_asbd.mSampleRate.round() as u32
-            } else {
-                get_device_sample_rate(agg_id).unwrap_or(target_rate_hz)
-            };
+        let source_sample_rate_hz = resolve_tap_source_sample_rate_hz(
+            get_device_sample_rate(agg_id).ok(),
+            tap_asbd.mSampleRate,
+            target_rate_hz,
+        );
 
         let state = Box::new(CallbackState {
             resampler: StereoCaptureResampler::new(
@@ -980,7 +999,7 @@ mod ffi {
 
 #[cfg(test)]
 mod tests {
-    use super::{StereoBufferView, StereoCaptureResampler};
+    use super::{StereoBufferView, StereoCaptureResampler, resolve_tap_source_sample_rate_hz};
     use std::f32::consts::TAU;
 
     fn decode_stereo_s16(packets: &[Vec<u8>]) -> Vec<(i16, i16)> {
@@ -1165,5 +1184,28 @@ mod tests {
         assert_eq!(frames[1], (0, 32_767));
         assert_eq!(frames[2], (-32_767, 0));
         assert_eq!(frames[3], (0, 0));
+    }
+
+    #[test]
+    fn resolve_tap_source_sample_rate_prefers_aggregate_device_rate() {
+        // Bluetooth A2DP headset running at 44.1 kHz while tap ASBD reports 48 kHz.
+        assert_eq!(
+            resolve_tap_source_sample_rate_hz(Some(44_100), 48_000.0, 48_000),
+            44_100
+        );
+        // Falls back to tap ASBD when aggregate query fails or returns an invalid low rate.
+        assert_eq!(
+            resolve_tap_source_sample_rate_hz(None, 48_000.0, 44_100),
+            48_000
+        );
+        assert_eq!(
+            resolve_tap_source_sample_rate_hz(Some(0), 96_000.0, 48_000),
+            96_000
+        );
+        // Falls back to target rate when both aggregate and tap rates are unusable.
+        assert_eq!(
+            resolve_tap_source_sample_rate_hz(None, f64::NAN, 48_000),
+            48_000
+        );
     }
 }
