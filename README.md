@@ -17,10 +17,12 @@ Moving your headphones, microphone, camera, keyboard, clipboard, or biometric ap
 
 | Crate | Role |
 | :--- | :--- |
-| `io-fabric-protocol` | `#![forbid(unsafe_code)]` wire contracts, capability manifests, endpoint kinds, routing policies, attenuated lease specs, spatial adjacency |
-| `io-fabric-arbiter` | `#![forbid(unsafe_code)]` deterministic N-peer focus graph, lease arbiter, call auto-pinning, WASN best-mic election, 3-tier handoff planner |
-| `io-fabric-actuators` | OS-local discovery (PipeWire/BlueZ on Linux, CoreAudio/Bluetooth on macOS) and guarded Bluetooth handoff actuator plans |
-| `io-fabric-cli` | `io-fabric` CLI (`discover`, `sim`, `plan`) for live host inspection and multi-device desk simulation |
+| `io-fabric-protocol` | `#![forbid(unsafe_code)]` wire contracts, capability manifests, open-ended endpoint kinds, selectors, routing policies, attenuated lease specs, spatial adjacency |
+| `io-fabric-arbiter` | `#![forbid(unsafe_code)]` deterministic N-peer focus graph, N-device lease arbiter, per-rule call auto-pinning, WASN best-mic election, 3-tier handoff planner |
+| `io-fabric-actuators` | OS-local discovery (`PipeWire`/`BlueZ` on Linux, `CoreAudio`/Bluetooth on macOS) and guarded Bluetooth handoff plans |
+| `io-fabric-transport` | `#![forbid(unsafe_code)]` post-quantum `ML-DSA-65` RFC 7250 RPK mutual-TLS 1.3 QUIC transport with RFC 9221 `IOA1` audio datagrams and framed control streams |
+| `io-fabric-audio` | `#![forbid(unsafe_code)]` ASRC drift-compensating ring buffer with 40 ms deadman, N-track mixer, zero-root Linux `PipeWire` virtual mic/capture/playback, and native macOS `CoreAudio` (`cpal`) |
+| `io-fabric-cli` | `io-fabric` CLI (`discover`, `serve`, `patch`, `sim`, `bt-plan`) |
 
 ## Quickstart
 
@@ -28,6 +30,18 @@ Moving your headphones, microphone, camera, keyboard, clipboard, or biometric ap
 RUSTUP_TOOLCHAIN=ohm make check
 RUSTUP_TOOLCHAIN=ohm make discover
 RUSTUP_TOOLCHAIN=ohm make sim
+```
+
+Live duplex audio and microphone link between Linux and macOS (zero screen sharing):
+
+```sh
+# On Linux (streams system audio out, creates zero-root PipeWire "IO Fabric Microphone")
+io-fabric serve --bind 0.0.0.0:45454 --capture-system-audio --virtual-mic
+
+# On macOS (plays Linux audio in any headset, sends any chosen mic to Linux)
+io-fabric patch --connect <LINUX_IP>:45454 --pin <FINGERPRINT> \
+  --play-remote-audio --out-device "WH-1000XM4" \
+  --send-mic --mic-device "MacBook Pro Microphone"
 ```
 
 See [AGENTS.md](AGENTS.md) for repository invariants and development checks.

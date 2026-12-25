@@ -1,9 +1,11 @@
 //! `io-fabric` CLI: live host peripheral discovery, Bluetooth handoff planning,
-//! and multi-device desk simulation.
+//! multi-device desk simulation, and live encrypted QUIC duplex audio/mic patching.
 
 #![forbid(unsafe_code)]
 
-use clap::{Parser, Subcommand};
+mod live;
+
+use clap::{Args, Parser, Subcommand};
 use io_fabric_actuators::{discover_local_manifest, plan_bluetooth_swap};
 use io_fabric_arbiter::{LeaseArbiter, RouteRule, virtual_endpoint};
 use io_fabric_protocol::{
@@ -11,6 +13,8 @@ use io_fabric_protocol::{
     EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, EndpointSelector, LeaseSpec,
     MediaPrivacyMode, MicSignalReport, OsKind, PeerId, RoutingPolicy, SpatialEdge,
 };
+use live::{LivePatchConfig, run_patch, run_serve};
+use std::net::SocketAddr;
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
@@ -24,6 +28,61 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct LiveAudioArgs {
+    /// Expected remote peer 64-hex `ML-DSA-65` SPKI fingerprint for mutual TLS 1.3 pinning.
+    #[arg(long)]
+    pin: Option<String>,
+    /// Capture local system audio monitor and stream stereo 48 kHz over QUIC.
+    #[arg(long)]
+    capture_system_audio: bool,
+    /// Optional explicit system audio sink monitor target name.
+    #[arg(long)]
+    system_audio_target: Option<String>,
+    /// Capture a local microphone and stream mono 48 kHz over QUIC.
+    #[arg(long)]
+    send_mic: bool,
+    /// Optional microphone device name or substring (e.g. `"MacBook Pro Microphone"`, `"OBSBOT"`).
+    #[arg(long)]
+    mic_device: Option<String>,
+    /// Play incoming stereo audio on local speakers/headphones.
+    #[arg(long)]
+    play_remote_audio: bool,
+    /// Optional output device name or substring (e.g. `"FreeBuds"`).
+    #[arg(long)]
+    out_device: Option<String>,
+    /// Expose incoming mic audio as a zero-root virtual microphone (`PipeWire` on Linux).
+    #[arg(long)]
+    virtual_mic: bool,
+    /// Gain/ducking for incoming remote audio in tenths of a dB (0 = unity, -60 = -6 dB).
+    #[arg(long, default_value_t = 0)]
+    gain_tenths_db: i16,
+    /// Transmit a deterministic 440 Hz sine wave instead of live capture.
+    #[arg(long)]
+    test_tone: bool,
+    /// Automatic lease TTL in seconds (0 = stay active until Ctrl-C).
+    #[arg(long, default_value_t = 0)]
+    ttl_secs: u64,
+}
+
+impl From<LiveAudioArgs> for LivePatchConfig {
+    fn from(a: LiveAudioArgs) -> Self {
+        Self {
+            pin: a.pin,
+            capture_system_audio: a.capture_system_audio,
+            system_audio_target: a.system_audio_target,
+            send_mic: a.send_mic,
+            mic_device: a.mic_device,
+            play_remote_audio: a.play_remote_audio,
+            out_device: a.out_device,
+            virtual_mic: a.virtual_mic,
+            remote_audio_gain_tenths_db: a.gain_tenths_db,
+            test_tone: a.test_tone,
+            ttl_secs: a.ttl_secs,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Discover live audio sinks, microphones, and Bluetooth devices on this host.
@@ -34,6 +93,22 @@ enum Command {
         /// Emit full `CapabilityManifest` as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Listen on UDP for an encrypted `ML-DSA-65` QUIC duplex audio/mic patch.
+    Serve {
+        /// Local UDP bind address (default `0.0.0.0:45454`).
+        #[arg(long, default_value = "0.0.0.0:45454")]
+        bind: SocketAddr,
+        #[command(flatten)]
+        audio: LiveAudioArgs,
+    },
+    /// Connect to a remote `io-fabric serve` peer over `ML-DSA-65` QUIC for duplex audio/mic.
+    Patch {
+        /// Remote peer `IP:PORT` address (LAN or Tailscale).
+        #[arg(long)]
+        connect: SocketAddr,
+        #[command(flatten)]
+        audio: LiveAudioArgs,
     },
     /// Simulate a 3-device desk (Linux <-> Mac with `FreeBuds` 7i <-> iPad) across all 3 handoff tiers.
     Sim {
@@ -59,9 +134,10 @@ enum Command {
     },
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -70,7 +146,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Discover { peer, json } => {
             let manifest = discover_local_manifest(peer.as_deref()).map_err(|e| e.to_string())?;
@@ -106,6 +182,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Serve { bind, audio } => run_serve(bind, audio.into()).await,
+        Command::Patch { connect, audio } => run_patch(connect, audio.into()).await,
         Command::Sim { json } => run_desk_sim(json),
         Command::BtPlan {
             from,
@@ -272,12 +350,10 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
         policy: RoutingPolicy::FollowFocusUnlessBusy,
     });
 
-    // Scenario 1: Baseline on Mac -> drag left to Linux (Hex dictation gets MacBook 48kHz mic!).
     let s1_mac = arbiter.evaluate_desk(1_000);
     let _ = arbiter.move_focus_edge(SpatialEdge::Left);
     let s2_linux = arbiter.evaluate_desk(2_000);
 
-    // Scenario 2: Zoom call starts on Mac while cursor stays on Linux -> mic auto-pins to Mac.
     arbiter.set_endpoint_busy(
         &mac,
         &EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
@@ -285,8 +361,6 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
     );
     let s3_call_pinned = arbiter.evaluate_desk(3_000);
 
-    // Scenario 3: Call ends, user clicks iPad to listen natively -> Tier 1 Bluetooth handoff,
-    // while MacBook Pro mic stays routed to Linux!
     arbiter.set_endpoint_busy(
         &mac,
         &EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
@@ -300,7 +374,6 @@ fn run_desk_sim(json: bool) -> Result<(), String> {
     );
     let s4_asymmetric_ipad = arbiter.evaluate_desk(4_000);
 
-    // Scenario 4: Attenuated 60 s SemanticOnly mic lease to Linux/sandbox + AutoBestMic report.
     arbiter.report_mic_signal(MicSignalReport {
         peer_id: mac.clone(),
         endpoint_id: EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
