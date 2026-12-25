@@ -5,6 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ipc;
+
+pub use ipc::{
+    DaemonRequest, DaemonResponse, DaemonStatus, IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES,
+    PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
+};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -350,6 +357,17 @@ pub enum RoutingPolicy {
     Pinned { targets: Vec<PeerId> },
     /// Elect the highest-clarity physical microphone across nearby devices per utterance.
     AutoBestMic,
+}
+
+/// Flexible routing rule binding any matching endpoint(s) to a routing policy.
+///
+/// Users can attach arbitrarily many rules (for example two independent microphones,
+/// five cameras routed to different sinks, or zero keyboards).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteRule {
+    pub rule_id: String,
+    pub selector: EndpointSelector,
+    pub policy: RoutingPolicy,
 }
 
 /// Whether raw media frames or only local semantic extractions may leave the source peer.

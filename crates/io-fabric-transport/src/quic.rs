@@ -47,12 +47,14 @@ pub enum TransportError {
 }
 
 /// Incoming client authentication policy on a listening [`QuicPeer`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum PeerPinPolicy {
     /// Accept any valid `ML-DSA-65` Raw Public Key peer (useful for initial LAN pairing).
     AnyMlDsa65Rpk,
     /// Require an exact SHA-256 SPKI fingerprint match before completing TLS 1.3 handshake.
     Pinned(NodeFingerprint),
+    /// Accept any peer whose `ML-DSA-65` fingerprint appears in a live shared allowlist.
+    AllowList(Arc<std::sync::RwLock<Vec<NodeFingerprint>>>),
 }
 
 fn verify_ml_dsa_65_tls13(
@@ -170,12 +172,26 @@ impl ClientCertVerifier for RpkClientVerifier {
                 "client credential is not a valid ML-DSA-65 RPK".into(),
             ));
         }
-        if let PeerPinPolicy::Pinned(expected) = self.policy {
-            let actual = NodeFingerprint::from_spki_der(end_entity.as_ref());
-            if !actual.ct_eq(&expected) {
-                return Err(rustls::Error::General(format!(
-                    "client fingerprint mismatch: expected {expected:?}, got {actual:?}"
-                )));
+        match &self.policy {
+            PeerPinPolicy::AnyMlDsa65Rpk => {}
+            PeerPinPolicy::Pinned(expected) => {
+                let actual = NodeFingerprint::from_spki_der(end_entity.as_ref());
+                if !actual.ct_eq(expected) {
+                    return Err(rustls::Error::General(format!(
+                        "client fingerprint mismatch: expected {expected:?}, got {actual:?}"
+                    )));
+                }
+            }
+            PeerPinPolicy::AllowList(allowed) => {
+                let actual = NodeFingerprint::from_spki_der(end_entity.as_ref());
+                let guard = allowed
+                    .read()
+                    .map_err(|_| rustls::Error::General("trust allowlist poisoned".into()))?;
+                if !guard.iter().any(|fp| actual.ct_eq(fp)) {
+                    return Err(rustls::Error::General(format!(
+                        "client fingerprint {actual:?} is not in trusted allowlist"
+                    )));
+                }
             }
         }
         Ok(ClientCertVerified::assertion())

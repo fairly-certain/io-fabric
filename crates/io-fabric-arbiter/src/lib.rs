@@ -13,7 +13,7 @@ pub mod arbiter;
 pub mod focus;
 
 pub use arbiter::{
-    ArbiterError, BestMicConfig, DeskRoutePlan, HandoffDecision, LeaseArbiter, RouteRule,
-    virtual_endpoint,
+    ArbiterError, BestMicConfig, DeskRoutePlan, HandoffDecision, LeaseArbiter, virtual_endpoint,
 };
 pub use focus::{FocusError, FocusTransition, SpatialFocusGraph};
+pub use io_fabric_protocol::RouteRule;

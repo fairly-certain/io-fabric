@@ -8,7 +8,7 @@ use crate::focus::{FocusError, FocusTransition, SpatialFocusGraph};
 use io_fabric_protocol::{
     ActiveLease, CapabilityManifest, EndpointDescriptor, EndpointDirection, EndpointId,
     EndpointKind, EndpointSelector, Epoch, HandoffTier, LeaseId, LeaseSpec, MicSignalReport,
-    PeerId, ProtocolError, RouteAction, RoutingPolicy, SpatialEdge,
+    PeerId, ProtocolError, RouteAction, RouteRule, RoutingPolicy, SpatialEdge,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,17 +49,6 @@ impl Default for BestMicConfig {
             latency_penalty_tenths_db_per_ms: 1,
         }
     }
-}
-
-/// Flexible routing rule binding any matching endpoint(s) to a routing policy.
-///
-/// Users can attach arbitrarily many rules (for example two independent microphones,
-/// five cameras routed to different sinks, or zero keyboards).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteRule {
-    pub rule_id: String,
-    pub selector: EndpointSelector,
-    pub policy: RoutingPolicy,
 }
 
 /// Chosen handoff mechanism and explanation for routing an endpoint to a target peer.
@@ -122,6 +111,16 @@ impl LeaseArbiter {
             last_elected_mic: None,
             best_mic_cfg: BestMicConfig::default(),
         }
+    }
+
+    /// Open-ended list of routing rules (zero assumptions on device counts or kinds).
+    pub fn rules(&self) -> &[RouteRule] {
+        &self.rules
+    }
+
+    /// Current per-rule busy pins.
+    pub fn pinned_rules(&self) -> &BTreeMap<String, PeerId> {
+        &self.auto_pinned_rules
     }
 
     /// Borrow the underlying N-peer spatial focus graph.

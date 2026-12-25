@@ -146,6 +146,34 @@ impl FabricIdentity {
         })
     }
 
+    /// Load and validate a persisted `ML-DSA-65` PKCS#8 v1 private key.
+    pub fn from_pkcs8_der(pkcs8_der: Zeroizing<Vec<u8>>) -> Result<Self, TransportError> {
+        let key_pair = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, pkcs8_der.as_slice())
+            .map_err(|_| TransportError::Identity("invalid ML-DSA-65 PKCS#8 private key".into()))?;
+        let raw_pub = key_pair.public_key().as_ref();
+        let mut spki_der = Vec::with_capacity(ML_DSA_65_SPKI_DER_LEN);
+        spki_der.extend_from_slice(&ML_DSA_65_SPKI_DER_PREFIX);
+        spki_der.extend_from_slice(raw_pub);
+        if !is_valid_ml_dsa_65_spki_der(&spki_der) {
+            return Err(TransportError::Identity(format!(
+                "unexpected ML-DSA-65 SPKI length {}",
+                spki_der.len()
+            )));
+        }
+        let fingerprint = NodeFingerprint::from_spki_der(&spki_der);
+        Ok(Self {
+            pkcs8_der,
+            spki_der,
+            fingerprint,
+        })
+    }
+
+    /// Borrow the raw PKCS#8 DER bytes for secure persistence.
+    #[must_use]
+    pub fn pkcs8_der(&self) -> &[u8] {
+        self.pkcs8_der.as_slice()
+    }
+
     /// SHA-256 fingerprint of this identity's SPKI DER.
     #[must_use]
     pub const fn fingerprint(&self) -> NodeFingerprint {
