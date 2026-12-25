@@ -1,9 +1,9 @@
 //! Real-time audio DSP (lock-free `rtrb` SPSC datapath, adaptive PI cubic ASRC jitter buffer,
 //! 40 ms privacy deadman, DTX silence suppression, IMA-ADPCM compact codec + PLC, N-track mixer)
-//! and OS audio backends (Linux `PipeWire` zero-root virtual mic/capture/playback,
-//! macOS native `CoreAudio` via `cpal`).
+//! and OS audio backends (Linux `PipeWire` native & zero-root CLI virtual mic/capture/playback,
+//! macOS native `CoreAudio` via `cpal` + macOS 14.2+ `CoreAudio` Process Tap system-audio capture).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod codec;
 pub mod dtx;
@@ -18,6 +18,8 @@ pub mod linux;
 pub mod linux_pw;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_capture;
 
 pub use codec::{
     AUDIO_PACKET_HEADER_LEN, AudioCodec, AudioPacket, AudioStreamDecoder, CodecError,

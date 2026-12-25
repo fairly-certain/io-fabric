@@ -30,6 +30,11 @@ aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc
 bytes = "=1.12.2" # zero-copy datagram buffers for QUIC audio frames
 clap = { version = "=4.6.7", features = ["derive", "env"] } # io-fabric-cli: CLI argument parser
 cpal = "=0.18.2" # macOS native CoreAudio capture & playback (target-gated to macOS)
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] } # macOS CoreAudio Process Tap Objective-C runtime (already in lockfile via cpal)
+objc2-core-audio = { version = "=0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] } # macOS 14.2+ AudioHardwareCreateProcessTap & CATapDescription (already in lockfile via cpal)
+objc2-core-audio-types = { version = "=0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] } # macOS CoreAudio AudioBufferList & AudioStreamBasicDescription (already in lockfile via cpal)
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] } # macOS CoreAudio aggregate device CFDictionary/CFString (already in lockfile via cpal)
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSUUID", "NSValue"] } # macOS CATapDescription NSArray/NSNumber/NSString/NSUUID (already in lockfile via cpal)
 pipewire = { version = "=0.10.1", features = ["v0_3_49"] } # opt-in native Linux PipeWire in-process streams & virtual mic (target-gated to linux)
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] } # QUIC transport with RFC 9221 unreliable datagrams
 rtrb = "=0.3.6" # lock-free wait-free SPSC ring buffer for real-time audio callbacks

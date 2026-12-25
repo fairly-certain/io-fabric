@@ -5,11 +5,13 @@
 #![forbid(unsafe_code)]
 
 pub mod identity;
+pub mod links;
 pub mod quic;
 pub mod store;
 pub mod wire;
 
 pub use identity::{FabricIdentity, ML_DSA_65_SPKI_DER_LEN, NodeFingerprint};
+pub use links::LinkStore;
 pub use quic::{FabricConnection, PeerPinPolicy, QuicPeer, TransportError};
 pub use store::{FileIdentityStore, TrustStore, default_config_dir};
 pub use wire::{

@@ -593,10 +593,42 @@ fn spawn_platform_senders(
         }));
     }
     if cfg.capture_system_audio {
-        let target = cfg.system_audio_target.as_deref().unwrap_or("default");
+        let mut cap = io_fabric_audio::macos_capture::MacOsSystemAudioCapture::start(
+            cfg.system_audio_target.as_deref(),
+            DEFAULT_SAMPLE_RATE_HZ,
+            DEFAULT_FRAME_SAMPLES,
+        )
+        .map_err(|e| format!("failed to start macOS CoreAudio Process Tap capture: {e}"))?;
         println!(
-            "Note: macOS system-audio capture ({target}) requires ScreenCaptureKit (planned next); mic capture + remote playback are active."
+            "Capturing macOS system audio: {} ({} Hz -> {} Hz stereo)",
+            cap.target_name(),
+            cap.source_sample_rate_hz(),
+            DEFAULT_SAMPLE_RATE_HZ
         );
+        let conn_tx = conn.clone();
+        let running_tx = Arc::clone(running);
+        let tx_count = Arc::clone(tx_packets);
+        tasks.push(tokio::spawn(async move {
+            let mut seq = 0u32;
+            while running_tx.load(Ordering::Acquire) {
+                let Some(pcm) = cap.recv_frame().await else {
+                    break;
+                };
+                let frame = AudioFrame {
+                    track_id: TRACK_SYSTEM_AUDIO,
+                    seq,
+                    sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
+                    channels: 2,
+                    codec: WireCodec::PcmS16Le,
+                    flags: 0,
+                    payload: Bytes::from(pcm),
+                };
+                if conn_tx.send_audio_frame(&frame).is_ok() {
+                    seq = seq.wrapping_add(1);
+                    tx_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
     }
     Ok(())
 }

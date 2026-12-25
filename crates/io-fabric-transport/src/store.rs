@@ -7,7 +7,10 @@ use io_fabric_protocol::TrustedPeerRecord;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -24,7 +27,7 @@ pub fn default_config_dir() -> Result<PathBuf, TransportError> {
     Ok(PathBuf::from(home).join(".config").join("io-fabric"))
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), TransportError> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), TransportError> {
     if dir.exists() {
         let meta = fs::symlink_metadata(dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -47,7 +50,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), TransportError> {
     Ok(())
 }
 
-fn verify_private_file(path: &Path) -> Result<(), TransportError> {
+pub(crate) fn verify_private_file(path: &Path) -> Result<(), TransportError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(TransportError::Identity(format!(
@@ -66,26 +69,40 @@ fn verify_private_file(path: &Path) -> Result<(), TransportError> {
     Ok(())
 }
 
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), TransportError> {
+fn write_sync_rename(
+    mut file: fs::File,
+    tmp: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), TransportError> {
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), TransportError> {
     let parent = path
         .parent()
         .ok_or_else(|| TransportError::Config("missing parent directory".into()))?;
     ensure_private_dir(parent)?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{seq}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
+        std::process::id(),
     ));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
-    let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let file = opts.open(&tmp)?;
+    let res = write_sync_rename(file, &tmp, path, bytes);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Fail-closed durable storage for this host's `ML-DSA-65` Raw Public Key identity.
