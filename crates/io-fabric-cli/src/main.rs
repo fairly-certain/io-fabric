@@ -1,0 +1,374 @@
+//! `io-fabric` CLI: live host peripheral discovery, Bluetooth handoff planning,
+//! and multi-device desk simulation.
+
+#![forbid(unsafe_code)]
+
+use clap::{Parser, Subcommand};
+use io_fabric_actuators::{discover_local_manifest, plan_bluetooth_swap};
+use io_fabric_arbiter::{LeaseArbiter, RoleBinding, virtual_endpoint};
+use io_fabric_protocol::{
+    AudioCodec, AudioFormat, BluetoothDeviceInfo, CapabilityManifest, EgressScope,
+    EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, LeaseSpec, MediaPrivacyMode,
+    MicSignalReport, OsKind, PeerId, RoutingPolicy, SpatialEdge,
+};
+use std::process::ExitCode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "io-fabric",
+    version,
+    about = "Personal multi-device I/O routing fabric CLI"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Discover live audio sinks, microphones, and Bluetooth devices on this host.
+    Discover {
+        /// Optional peer ID override (defaults to hostname).
+        #[arg(long)]
+        peer: Option<String>,
+        /// Emit full `CapabilityManifest` as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Simulate a 3-device desk (Linux <-> Mac with `FreeBuds` 7i <-> iPad) across all 3 handoff tiers.
+    Sim {
+        /// Emit structured JSON snapshots instead of human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a guarded Bluetooth handoff plan between two OSes without mutating radio state.
+    BtPlan {
+        #[arg(long, default_value = "mac")]
+        from: String,
+        #[arg(long, default_value = "macos")]
+        from_os: String,
+        #[arg(long, default_value = "ipad")]
+        to: String,
+        #[arg(long, default_value = "ipados")]
+        to_os: String,
+        #[arg(long, default_value = "AA:BB:CC:DD:EE:01")]
+        mac: String,
+        /// Prefer A2DP stereo output only (avoid 16 kHz HFP mic degradation).
+        #[arg(long, default_value_t = true)]
+        a2dp_only: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Command::Discover { peer, json } => {
+            let manifest = discover_local_manifest(peer.as_deref()).map_err(|e| e.to_string())?;
+            if json {
+                let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Peer: {} ({:?}, host={})",
+                    manifest.peer_id, manifest.os, manifest.hostname
+                );
+                println!("Endpoints ({}):", manifest.endpoints.len());
+                for ep in &manifest.endpoints {
+                    let def = if ep.is_default { " [default]" } else { "" };
+                    let fmt = ep.audio_format.map_or_else(String::new, |f| {
+                        format!(
+                            " ({} Hz, {} ch, {:?})",
+                            f.sample_rate_hz, f.channels, f.codec
+                        )
+                    });
+                    println!(
+                        "  - {:?}/{:?} {}{}{}",
+                        ep.kind, ep.direction, ep.label, fmt, def
+                    );
+                }
+                if !manifest.bluetooth_devices.is_empty() {
+                    println!("Bluetooth devices ({}):", manifest.bluetooth_devices.len());
+                    for bt in &manifest.bluetooth_devices {
+                        let state = if bt.connected { "connected" } else { "paired" };
+                        println!("  - {} ({}) [{}]", bt.name, bt.mac_address, state);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Sim { json } => run_desk_sim(json),
+        Command::BtPlan {
+            from,
+            from_os,
+            to,
+            to_os,
+            mac,
+            a2dp_only,
+        } => {
+            let from_peer = PeerId::new(from).map_err(|e| e.to_string())?;
+            let to_peer = PeerId::new(to).map_err(|e| e.to_string())?;
+            let plan = plan_bluetooth_swap(
+                &from_peer,
+                parse_os(&from_os)?,
+                &to_peer,
+                parse_os(&to_os)?,
+                &mac,
+                a2dp_only,
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+    }
+}
+
+fn parse_os(raw: &str) -> Result<OsKind, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "linux" => Ok(OsKind::Linux),
+        "mac" | "macos" => Ok(OsKind::MacOs),
+        "ipad" | "ipados" => Ok(OsKind::IPadOs),
+        "ios" => Ok(OsKind::IOs),
+        "android" => Ok(OsKind::Android),
+        "bridge" | "usb" => Ok(OsKind::UsbBridge),
+        "sandbox" => Ok(OsKind::Sandbox),
+        other => Err(format!("unknown OS kind: {other}")),
+    }
+}
+
+fn run_desk_sim(json: bool) -> Result<(), String> {
+    let mac = PeerId::new("mac").map_err(|e| e.to_string())?;
+    let linux = PeerId::new("actuallymaybe-linux").map_err(|e| e.to_string())?;
+    let ipad = PeerId::new("ipad").map_err(|e| e.to_string())?;
+    let bt_mac = "AA:BB:CC:DD:EE:01".to_owned();
+
+    let mut arbiter = LeaseArbiter::new(mac.clone());
+    arbiter.register_manifest(CapabilityManifest {
+        peer_id: mac.clone(),
+        hostname: "mac".to_owned(),
+        os: OsKind::MacOs,
+        endpoints: vec![
+            EndpointDescriptor {
+                id: EndpointId::new("freebuds-7i-out").map_err(|e| e.to_string())?,
+                label: "HUAWEI FreeBuds 7i (A2DP)".to_owned(),
+                kind: EndpointKind::AudioOut,
+                direction: EndpointDirection::Sink,
+                supports_virtual_injection: false,
+                audio_format: Some(AudioFormat {
+                    sample_rate_hz: 44_100,
+                    channels: 2,
+                    codec: AudioCodec::Opus10ms,
+                }),
+                bluetooth_mac: Some(bt_mac.clone()),
+                is_default: true,
+            },
+            EndpointDescriptor {
+                id: EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+                label: "MacBook Pro Microphone (48 kHz)".to_owned(),
+                kind: EndpointKind::AudioIn,
+                direction: EndpointDirection::Source,
+                supports_virtual_injection: false,
+                audio_format: Some(AudioFormat {
+                    sample_rate_hz: 48_000,
+                    channels: 1,
+                    codec: AudioCodec::Opus5ms,
+                }),
+                bluetooth_mac: None,
+                is_default: false,
+            },
+        ],
+        bluetooth_devices: vec![BluetoothDeviceInfo {
+            mac_address: bt_mac.clone(),
+            name: "HUAWEI FreeBuds 7i".to_owned(),
+            connected: true,
+            multipoint: true,
+            supports_a2dp: true,
+            supports_hfp: true,
+        }],
+    });
+    arbiter.register_manifest(CapabilityManifest {
+        peer_id: linux.clone(),
+        hostname: "actuallymaybe-linux".to_owned(),
+        os: OsKind::Linux,
+        endpoints: vec![
+            virtual_endpoint(
+                "pipewire-monitor",
+                "PipeWire System Monitor",
+                EndpointKind::AudioOut,
+                EndpointDirection::Source,
+            )
+            .map_err(|e| e.to_string())?,
+            virtual_endpoint(
+                "io-fabric-virtual-mic",
+                "IO Fabric Virtual Mic (Hex/Browser)",
+                EndpointKind::AudioIn,
+                EndpointDirection::Sink,
+            )
+            .map_err(|e| e.to_string())?,
+        ],
+        bluetooth_devices: vec![],
+    });
+    arbiter.register_manifest(CapabilityManifest {
+        peer_id: ipad.clone(),
+        hostname: "ipad".to_owned(),
+        os: OsKind::IPadOs,
+        endpoints: vec![EndpointDescriptor {
+            id: EndpointId::new("ipad-audio-out").map_err(|e| e.to_string())?,
+            label: "iPad Native Playback".to_owned(),
+            kind: EndpointKind::AudioOut,
+            direction: EndpointDirection::Sink,
+            supports_virtual_injection: false,
+            audio_format: None,
+            bluetooth_mac: None,
+            is_default: true,
+        }],
+        bluetooth_devices: vec![BluetoothDeviceInfo {
+            mac_address: bt_mac,
+            name: "HUAWEI FreeBuds 7i".to_owned(),
+            connected: false,
+            multipoint: true,
+            supports_a2dp: true,
+            supports_hfp: true,
+        }],
+    });
+
+    arbiter
+        .link_peers(linux.clone(), SpatialEdge::Right, mac.clone())
+        .map_err(|e| e.to_string())?;
+    arbiter
+        .link_peers(mac.clone(), SpatialEdge::Right, ipad.clone())
+        .map_err(|e| e.to_string())?;
+
+    arbiter.set_role(RoleBinding {
+        role_name: "headphones".to_owned(),
+        kind: EndpointKind::AudioOut,
+        anchor_peer: mac.clone(),
+        anchor_endpoint: EndpointId::new("freebuds-7i-out").map_err(|e| e.to_string())?,
+        policy: RoutingPolicy::MixAll {
+            duck_unfocused_tenths_db: -60,
+        },
+    });
+    arbiter.set_role(RoleBinding {
+        role_name: "microphone".to_owned(),
+        kind: EndpointKind::AudioIn,
+        anchor_peer: mac.clone(),
+        anchor_endpoint: EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        policy: RoutingPolicy::FollowFocusUnlessBusy,
+    });
+
+    // Scenario 1: Baseline on Mac -> drag left to Linux (Hex dictation gets MacBook 48kHz mic!).
+    let s1_mac = arbiter.evaluate_desk(1_000);
+    let _ = arbiter.move_focus_edge(SpatialEdge::Left);
+    let s2_linux = arbiter.evaluate_desk(2_000);
+
+    // Scenario 2: Zoom call starts on Mac while cursor stays on Linux -> mic auto-pins to Mac.
+    arbiter.set_endpoint_busy(
+        mac.clone(),
+        EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        true,
+    );
+    let s3_call_pinned = arbiter.evaluate_desk(3_000);
+
+    // Scenario 3: Call ends, user clicks iPad to listen natively -> Tier 1 Bluetooth handoff,
+    // while MacBook Pro mic stays routed to Linux!
+    arbiter.set_endpoint_busy(
+        mac.clone(),
+        EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        false,
+    );
+    arbiter.set_role_policy(
+        "headphones",
+        RoutingPolicy::Pinned {
+            target: ipad.clone(),
+        },
+    );
+    let s4_asymmetric_ipad = arbiter.evaluate_desk(4_000);
+
+    // Scenario 4: Attenuated 60 s SemanticOnly mic lease to Linux/sandbox + AutoBestMic report.
+    arbiter.report_mic_signal(MicSignalReport {
+        peer_id: mac.clone(),
+        endpoint_id: EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+        vad_active: true,
+        snr_tenths_db: 265,
+        latency_ms: 2,
+        observed_at_ms: 4_100,
+    });
+    let (lease, _) = arbiter
+        .grant_lease(
+            LeaseSpec {
+                source_peer: mac,
+                source_endpoint: EndpointId::new("macbook-pro-mic").map_err(|e| e.to_string())?,
+                sink_peer: linux,
+                sink_endpoint: EndpointId::new("io-fabric-virtual-mic")
+                    .map_err(|e| e.to_string())?,
+                kind: EndpointKind::AudioIn,
+                ttl_ms: 60_000,
+                privacy: MediaPrivacyMode::SemanticOnly,
+                max_redelegation: 0,
+                egress: EgressScope::LocalMeshOnly,
+            },
+            4_200,
+        )
+        .map_err(|e| e.to_string())?;
+    let expired = arbiter.tick(65_000);
+
+    if json {
+        let out = serde_json::json!({
+            "step_1_mac_baseline": s1_mac,
+            "step_2_drag_left_linux": s2_linux,
+            "step_3_mac_call_autopinned": s3_call_pinned,
+            "step_4_asymmetric_ipad_bt_swap": s4_asymmetric_ipad,
+            "step_5_semantic_lease_reaped": {
+                "lease_id": lease.id,
+                "reaped_actions": expired,
+            }
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("=== IO Fabric 3-Device Desk Simulation ===");
+        println!(
+            "Topology: [actuallymaybe-linux] <--edge--> [mac (FreeBuds 7i + MBP Mic)] <--edge--> [ipad]"
+        );
+        println!();
+        println!(
+            "1. Focus on mac:       focused={}, actions={}",
+            s1_mac.focused_peer,
+            s1_mac.actions.len()
+        );
+        println!(
+            "2. Drag left to linux: focused={}, mic_pinned={:?}",
+            s2_linux.focused_peer, s2_linux.mic_pinned_peer
+        );
+        println!(
+            "3. Call starts on mac: focused={}, mic_pinned={:?} (auto-pinned!)",
+            s3_call_pinned.focused_peer, s3_call_pinned.mic_pinned_peer
+        );
+        println!("4. Asymmetric iPad audio + Linux mic:");
+        for d in &s4_asymmetric_ipad.handoff_decisions {
+            println!(
+                "   - target={} -> {:?} ({})",
+                d.target_peer, d.tier, d.reason
+            );
+        }
+        println!(
+            "5. SemanticOnly lease {} auto-reaped at t=65s: {} action(s)",
+            lease.id,
+            expired.len()
+        );
+    }
+    Ok(())
+}

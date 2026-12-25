@@ -1,0 +1,21 @@
+[package]
+name = "io-fabric-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "io-fabric"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+io-fabric-actuators = { path = "../io-fabric-actuators" }
+io-fabric-arbiter = { path = "../io-fabric-arbiter" }
+io-fabric-protocol = { path = "../io-fabric-protocol" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
