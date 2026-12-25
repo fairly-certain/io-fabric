@@ -99,6 +99,9 @@ struct LiveAudioArgs {
         default_missing_value = "true"
     )]
     dtx: bool,
+    /// Enable 1-packet in-band piggyback IMA-ADPCM FEC for single-packet loss recovery.
+    #[arg(long, default_value_t = false)]
+    fec: bool,
     /// Wire audio codec (`pcm` for zero-codec LAN fast path, `adpcm` for 4:1 compact mode).
     #[arg(long, value_enum, default_value_t = CliAudioCodec::Pcm)]
     codec: CliAudioCodec,
@@ -123,6 +126,7 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             virtual_mic: a.virtual_mic,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
             dtx: a.dtx,
+            fec: a.fec,
             codec: a.codec.into(),
             test_tone: a.test_tone,
             ttl_secs: a.ttl_secs,

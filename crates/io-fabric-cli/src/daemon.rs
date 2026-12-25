@@ -335,6 +335,7 @@ async fn handle_inbound_quic(
         virtual_mic,
         remote_audio_gain_tenths_db: 0,
         dtx: true,
+        fec: false,
         codec: WireAudioCodec::Pcm16,
         test_tone: false,
         ttl_secs: 0,
@@ -508,6 +509,7 @@ fn spawn_supervised_outbound(
                         virtual_mic: spec.virtual_mic,
                         remote_audio_gain_tenths_db: spec.gain_tenths_db,
                         dtx: spec.dtx,
+                        fec: false,
                         codec: match spec.codec {
                             Some(AudioCodec::ImaAdpcm) => WireAudioCodec::ImaAdpcm,
                             _ => WireAudioCodec::Pcm16,

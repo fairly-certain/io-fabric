@@ -3,9 +3,9 @@
 use bytes::Bytes;
 use io_fabric_actuators::discover_local_manifest;
 use io_fabric_audio::{
-    AUDIO_DEADMAN_MS, AdaptiveJitterConfig, AudioCodec, AudioStreamDecoder, DEFAULT_FRAME_SAMPLES,
-    DEFAULT_SAMPLE_RATE_HZ, DtxConfig, DtxDecision, DtxGate, ImaAdpcmEncoder, LockFreeAudioOutput,
-    PLAYBACK_DEADMAN_MS, RingStats, ToneGenerator, lock_free_audio_pair,
+    AUDIO_DEADMAN_MS, AdaptiveJitterConfig, AudioCodec, DEFAULT_FRAME_SAMPLES,
+    DEFAULT_SAMPLE_RATE_HZ, DtxConfig, DtxDecision, DtxGate, FecAudioReceiver, FecAudioSender,
+    LockFreeAudioOutput, PLAYBACK_DEADMAN_MS, RingStats, ToneGenerator, lock_free_audio_pair,
 };
 use io_fabric_transport::{
     AUDIO_FLAG_DTX_SILENCE, AudioFrame, ControlMessage, FabricConnection, NodeFingerprint,
@@ -42,6 +42,8 @@ pub(crate) struct LivePatchConfig {
     pub(crate) remote_audio_gain_tenths_db: i16,
     /// Enable silence suppression (DTX / 2 Hz keepalive) on outgoing audio streams.
     pub(crate) dtx: bool,
+    /// Enable 1-packet in-band piggyback IMA-ADPCM FEC for single-packet loss recovery.
+    pub(crate) fec: bool,
     /// Wire audio codec (`Pcm16` for LAN fast path, `ImaAdpcm` for 4:1 compact mode).
     pub(crate) codec: AudioCodec,
     /// Send a clean 440 Hz test sine wave instead of live capture (for loopback verification).
@@ -56,25 +58,31 @@ struct AudioTrackSender {
     codec: AudioCodec,
     dtx_enabled: bool,
     dtx: DtxGate,
-    adpcm: ImaAdpcmEncoder,
+    fec_sender: FecAudioSender,
     seq: u32,
 }
 
 impl AudioTrackSender {
-    fn new(track_id: u32, channels: u8, codec: AudioCodec, dtx_enabled: bool) -> Self {
+    fn new(
+        track_id: u32,
+        channels: u8,
+        codec: AudioCodec,
+        dtx_enabled: bool,
+        fec_enabled: bool,
+    ) -> Self {
         Self {
             track_id,
             channels,
             codec,
             dtx_enabled,
             dtx: DtxGate::new(DtxConfig::default()),
-            adpcm: ImaAdpcmEncoder::new(usize::from(channels)),
+            fec_sender: FecAudioSender::new(usize::from(channels), fec_enabled),
             seq: 0,
         }
     }
 
-    fn wire_codec(&self) -> WireCodec {
-        match self.codec {
+    fn wire_codec(codec: AudioCodec) -> WireCodec {
+        match codec {
             AudioCodec::Pcm16 => WireCodec::PcmS16Le,
             AudioCodec::ImaAdpcm => WireCodec::ImaAdpcm,
         }
@@ -83,14 +91,18 @@ impl AudioTrackSender {
     fn send_s16le(&mut self, conn: &FabricConnection, pcm_bytes: &[u8], tx_count: &AtomicU64) {
         if self.dtx_enabled {
             match self.dtx.process_s16le(pcm_bytes) {
-                DtxDecision::Suppress => return,
+                DtxDecision::Suppress => {
+                    self.fec_sender.on_dtx_silence();
+                    return;
+                }
                 DtxDecision::TransmitKeepalive => {
+                    self.fec_sender.on_dtx_silence();
                     let frame = AudioFrame {
                         track_id: self.track_id,
                         seq: self.seq,
                         sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
                         channels: self.channels,
-                        codec: self.wire_codec(),
+                        codec: Self::wire_codec(self.codec),
                         flags: AUDIO_FLAG_DTX_SILENCE,
                         payload: Bytes::new(),
                     };
@@ -104,12 +116,11 @@ impl AudioTrackSender {
             }
         }
 
-        let payload = match self.codec {
-            AudioCodec::Pcm16 => Bytes::copy_from_slice(pcm_bytes),
-            AudioCodec::ImaAdpcm => match self.adpcm.encode_s16le(pcm_bytes) {
-                Ok(encoded) => Bytes::from(encoded),
-                Err(_) => return,
-            },
+        let Ok(encoded) = self
+            .fec_sender
+            .encode_s16le(self.seq, self.codec, pcm_bytes)
+        else {
+            return;
         };
 
         let frame = AudioFrame {
@@ -117,9 +128,9 @@ impl AudioTrackSender {
             seq: self.seq,
             sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
             channels: self.channels,
-            codec: self.wire_codec(),
-            flags: 0,
-            payload,
+            codec: Self::wire_codec(encoded.codec),
+            flags: encoded.flags,
+            payload: encoded.payload,
         };
         if conn.send_audio_frame(&frame).is_ok() {
             self.seq = self.seq.wrapping_add(1);
@@ -335,9 +346,9 @@ where
         let mac_pb = mac_playback.clone();
         tasks.push(tokio::spawn(async move {
             let mut stereo_dec =
-                AudioStreamDecoder::new(DEFAULT_SAMPLE_RATE_HZ, 2, DEFAULT_FRAME_SAMPLES);
+                FecAudioReceiver::new(DEFAULT_SAMPLE_RATE_HZ, 2, DEFAULT_FRAME_SAMPLES);
             let mut mic_dec =
-                AudioStreamDecoder::new(DEFAULT_SAMPLE_RATE_HZ, 1, DEFAULT_FRAME_SAMPLES);
+                FecAudioReceiver::new(DEFAULT_SAMPLE_RATE_HZ, 1, DEFAULT_FRAME_SAMPLES);
 
             while running_rx.load(Ordering::Acquire) {
                 if let Ok(frame) = conn_rx.recv_audio_frame().await {
@@ -349,12 +360,9 @@ where
                         WireCodec::Opus => continue,
                     };
                     if frame.track_id == TRACK_SYSTEM_AUDIO {
-                        let Ok(decoded) = stereo_dec.decode_frame(
-                            frame.seq,
-                            codec,
-                            frame.is_dtx_silence(),
-                            &frame.payload,
-                        ) else {
+                        let Ok(decoded) =
+                            stereo_dec.decode_frame(frame.seq, codec, frame.flags, &frame.payload)
+                        else {
                             continue;
                         };
                         if decoded.out_of_order {
@@ -362,8 +370,8 @@ where
                         }
                         #[cfg(target_os = "macos")]
                         if let Some(pb) = &mac_pb {
-                            for concealed in &decoded.concealed_frames {
-                                pb.push_s16le_samples(concealed, now_ms);
+                            for extra in &decoded.recovered_or_concealed_frames {
+                                pb.push_s16le_samples(extra, now_ms);
                             }
                             if decoded.is_dtx_silence {
                                 pb.push_dtx_keepalive(frame.seq, now_ms);
@@ -372,8 +380,8 @@ where
                             }
                             continue;
                         }
-                        for concealed in &decoded.concealed_frames {
-                            stereo_in.push_s16le_samples(concealed, now_ms);
+                        for extra in &decoded.recovered_or_concealed_frames {
+                            stereo_in.push_s16le_samples(extra, now_ms);
                         }
                         if decoded.is_dtx_silence {
                             stereo_in.push_dtx_keepalive(frame.seq, now_ms);
@@ -381,19 +389,16 @@ where
                             stereo_in.push_sequenced_s16le_samples(frame.seq, samples, now_ms);
                         }
                     } else if frame.track_id == TRACK_MIC_UPLINK {
-                        let Ok(decoded) = mic_dec.decode_frame(
-                            frame.seq,
-                            codec,
-                            frame.is_dtx_silence(),
-                            &frame.payload,
-                        ) else {
+                        let Ok(decoded) =
+                            mic_dec.decode_frame(frame.seq, codec, frame.flags, &frame.payload)
+                        else {
                             continue;
                         };
                         if decoded.out_of_order {
                             continue;
                         }
-                        for concealed in &decoded.concealed_frames {
-                            mic_in.push_s16le_samples(concealed, now_ms);
+                        for extra in &decoded.recovered_or_concealed_frames {
+                            mic_in.push_s16le_samples(extra, now_ms);
                         }
                         if decoded.is_dtx_silence {
                             mic_in.push_dtx_keepalive(frame.seq, now_ms);
@@ -422,10 +427,11 @@ where
         };
         let channels: u8 = if send_stereo { 2 } else { 1 };
         let codec = cfg.codec;
+        let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut tone_gen =
                 ToneGenerator::new(440.0, DEFAULT_SAMPLE_RATE_HZ, usize::from(channels), 0.15);
-            let mut sender = AudioTrackSender::new(track_id, channels, codec, false);
+            let mut sender = AudioTrackSender::new(track_id, channels, codec, false, fec);
             let mut ticker = tokio::time::interval(Duration::from_millis(5));
             while running_tx.load(Ordering::Acquire) {
                 ticker.tick().await;
@@ -524,9 +530,10 @@ fn spawn_platform_senders(
         let tx_count = Arc::clone(tx_packets);
         let codec = cfg.codec;
         let dtx = cfg.dtx;
+        let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2 * 2]; // 5 ms stereo S16LE = 960 B
-            let mut sender = AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx);
+            let mut sender = AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec);
             while running_tx.load(Ordering::Acquire) {
                 if cap.read_exact(&mut buf).await.is_err() {
                     break;
@@ -545,9 +552,10 @@ fn spawn_platform_senders(
         let tx_count = Arc::clone(tx_packets);
         let codec = cfg.codec;
         let dtx = cfg.dtx;
+        let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2]; // 5 ms mono S16LE = 480 B
-            let mut sender = AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx);
+            let mut sender = AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx, fec);
             while running_tx.load(Ordering::Acquire) {
                 if cap.read_exact(&mut buf).await.is_err() {
                     break;
@@ -582,8 +590,9 @@ fn spawn_platform_senders(
         let tx_count = Arc::clone(tx_packets);
         let codec = cfg.codec;
         let dtx = cfg.dtx;
+        let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
-            let mut sender = AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx);
+            let mut sender = AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx, fec);
             while running_tx.load(Ordering::Acquire) {
                 let Some(pcm) = cap.recv_frame().await else {
                     break;
@@ -608,25 +617,16 @@ fn spawn_platform_senders(
         let conn_tx = conn.clone();
         let running_tx = Arc::clone(running);
         let tx_count = Arc::clone(tx_packets);
+        let codec = cfg.codec;
+        let dtx = cfg.dtx;
+        let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
-            let mut seq = 0u32;
+            let mut sender = AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec);
             while running_tx.load(Ordering::Acquire) {
                 let Some(pcm) = cap.recv_frame().await else {
                     break;
                 };
-                let frame = AudioFrame {
-                    track_id: TRACK_SYSTEM_AUDIO,
-                    seq,
-                    sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
-                    channels: 2,
-                    codec: WireCodec::PcmS16Le,
-                    flags: 0,
-                    payload: Bytes::from(pcm),
-                };
-                if conn_tx.send_audio_frame(&frame).is_ok() {
-                    seq = seq.wrapping_add(1);
-                    tx_count.fetch_add(1, Ordering::Relaxed);
-                }
+                sender.send_s16le(&conn_tx, &pcm, &tx_count);
             }
         }));
     }
