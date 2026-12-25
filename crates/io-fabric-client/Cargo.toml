@@ -1,0 +1,20 @@
+[package]
+name = "io-fabric-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ultra-thin zero-TLS/zero-audio Unix socket client and fake engine for embedding io-fabric controls into desktop apps."
+
+[dependencies]
+io-fabric-protocol = { path = "../io-fabric-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
