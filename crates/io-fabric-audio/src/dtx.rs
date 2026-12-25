@@ -8,7 +8,7 @@
 /// Configuration for [`DtxGate`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DtxConfig {
-    /// Normalized RMS threshold in `[0.0, 1.0]` (`0.003` is roughly -50.5 dBFS).
+    /// Minimum normalized RMS threshold in `[0.0, 1.0]` (`0.003` is roughly -50.5 dBFS).
     pub rms_threshold: f32,
     /// Duration to keep transmitting full audio after signal falls below threshold.
     pub hangover_ms: u32,
@@ -16,6 +16,17 @@ pub struct DtxConfig {
     pub keepalive_interval_ms: u32,
     /// Nominal frame duration in milliseconds (`5` ms = 200 Hz active frame rate).
     pub frame_duration_ms: u32,
+    /// Enable adaptive ambient-noise floor tracking (recommended for physical microphones).
+    pub adaptive_noise_floor: bool,
+    /// Multiplier applied to the tracked ambient noise floor (`3.5` ≈ +10.9 dB headroom).
+    pub noise_floor_multiplier: f32,
+    /// Upper clamp for the adaptive wake threshold (`0.025` ≈ -32 dBFS) so loud rooms
+    /// never swallow normal speech.
+    pub max_adaptive_threshold: f32,
+    /// EMA smoothing factor when signal drops below the tracked floor (fast downward adapt).
+    pub noise_floor_attack: f32,
+    /// EMA smoothing factor when non-speech ambient floor rises slowly (slow upward adapt).
+    pub noise_floor_release: f32,
 }
 
 impl Default for DtxConfig {
@@ -25,6 +36,33 @@ impl Default for DtxConfig {
             hangover_ms: 250,
             keepalive_interval_ms: 500,
             frame_duration_ms: 5,
+            adaptive_noise_floor: false,
+            noise_floor_multiplier: 3.5,
+            max_adaptive_threshold: 0.025,
+            noise_floor_attack: 0.08,
+            noise_floor_release: 0.004,
+        }
+    }
+}
+
+impl DtxConfig {
+    /// Preset tuned for live physical microphones with non-zero room ambient noise.
+    ///
+    /// Tracks steady laptop-fan / room floor (`-55` to `-44` dBFS) so idle microphones drop
+    /// to the 2 Hz keepalive cadence (~98–99% packet reduction) while preserving 0-frame wake
+    /// on quiet speech (`>= -35` dBFS) and clamping threshold growth at `-32` dBFS.
+    #[must_use]
+    pub fn microphone() -> Self {
+        Self {
+            rms_threshold: 0.003,
+            hangover_ms: 250,
+            keepalive_interval_ms: 500,
+            frame_duration_ms: 5,
+            adaptive_noise_floor: true,
+            noise_floor_multiplier: 3.5,
+            max_adaptive_threshold: 0.025,
+            noise_floor_attack: 0.08,
+            noise_floor_release: 0.004,
         }
     }
 }
@@ -65,6 +103,8 @@ pub struct DtxGate {
     hangover_remaining: u32,
     frames_since_keepalive: u32,
     in_silence: bool,
+    noise_floor_ema: f32,
+    noise_floor_initialized: bool,
     stats: DtxStats,
 }
 
@@ -81,7 +121,52 @@ impl DtxGate {
             hangover_remaining: 0,
             frames_since_keepalive: 0,
             in_silence: false,
+            noise_floor_ema: 0.0,
+            noise_floor_initialized: false,
             stats: DtxStats::default(),
+        }
+    }
+
+    /// Current tracked ambient noise floor RMS in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn noise_floor_rms(&self) -> f32 {
+        self.noise_floor_ema
+    }
+
+    /// Current effective wake RMS threshold, accounting for adaptive noise floor when enabled.
+    #[must_use]
+    pub fn effective_threshold(&self) -> f32 {
+        let floor = self.config.rms_threshold.max(0.0);
+        if !self.config.adaptive_noise_floor {
+            return floor;
+        }
+        let ceiling = self.config.max_adaptive_threshold.max(floor);
+        let mult = self.config.noise_floor_multiplier.max(1.0);
+        (self.noise_floor_ema * mult).clamp(floor, ceiling)
+    }
+
+    fn update_noise_floor(&mut self, rms: f32, current_threshold: f32) {
+        if !self.config.adaptive_noise_floor || !rms.is_finite() || rms < 0.0 {
+            return;
+        }
+        let max_floor = (self.config.max_adaptive_threshold
+            / self.config.noise_floor_multiplier.max(1.0))
+        .max(0.0);
+        if !self.noise_floor_initialized {
+            // Seed conservatively from the first frame clamped below the ceiling so
+            // starting mid-speech cannot lock the floor high.
+            self.noise_floor_ema = rms.min(max_floor);
+            self.noise_floor_initialized = true;
+            return;
+        }
+        if rms < self.noise_floor_ema {
+            let alpha = self.config.noise_floor_attack.clamp(0.0, 1.0);
+            self.noise_floor_ema += alpha * (rms - self.noise_floor_ema);
+        } else if rms <= current_threshold * 1.25 {
+            // Only slowly pull upward on near-floor ambient noise, never on loud speech.
+            let alpha = self.config.noise_floor_release.clamp(0.0, 1.0);
+            self.noise_floor_ema =
+                (self.noise_floor_ema + alpha * (rms - self.noise_floor_ema)).min(max_floor);
         }
     }
 
@@ -132,7 +217,19 @@ impl DtxGate {
     pub fn process_rms(&mut self, rms: f32) -> DtxDecision {
         self.stats.total_frames = self.stats.total_frames.saturating_add(1);
 
-        if rms >= self.config.rms_threshold {
+        let wake_threshold = self.effective_threshold();
+        self.update_noise_floor(rms, wake_threshold);
+        let effective_wake = self.effective_threshold();
+        // Schmitt hysteresis on adaptive mic gates: require full threshold to wake from
+        // silence, hold slightly lower (0.75x) while already transmitting to protect soft
+        // trailing syllables without letting ambient floor re-trigger.
+        let active_threshold = if self.config.adaptive_noise_floor && !self.in_silence {
+            (effective_wake * 0.75).max(self.config.rms_threshold)
+        } else {
+            effective_wake
+        };
+
+        if rms >= active_threshold {
             self.hangover_remaining = self.hangover_frames;
             self.in_silence = false;
             self.frames_since_keepalive = 0;
@@ -173,6 +270,8 @@ impl DtxGate {
         self.hangover_remaining = 0;
         self.frames_since_keepalive = 0;
         self.in_silence = false;
+        self.noise_floor_ema = 0.0;
+        self.noise_floor_initialized = false;
         self.stats = DtxStats::default();
     }
 }
@@ -282,5 +381,79 @@ mod tests {
         let r2 = DtxGate::rms_s16le(&bytes);
         assert!((r1 - r2).abs() < 1e-6);
         assert!(r1 > 0.3 && r1 < 0.4);
+    }
+
+    #[test]
+    fn adaptive_mic_suppresses_room_noise_and_wakes_immediately_on_speech() {
+        let mut gate = DtxGate::new(DtxConfig::microphone());
+
+        // Simulate 10 seconds (2000 x 5ms frames) of realistic MacBook mic idle room noise
+        // hovering around 0.0020..0.0045 RMS (which would chatter constantly on a static 0.003 gate).
+        for i in 0..2000 {
+            let ambient_rms = if i % 10 == 0 {
+                0.0045
+            } else if i % 3 == 0 {
+                0.0032
+            } else {
+                0.0020
+            };
+            let _ = gate.process_rms(ambient_rms);
+        }
+
+        let stats = gate.stats();
+        assert!(gate.is_in_silence());
+        assert!(
+            stats.packet_reduction_ratio() > 0.94,
+            "expected >94% reduction on realistic room noise, got {:.4} (threshold={:.5}, floor={:.5})",
+            stats.packet_reduction_ratio(),
+            gate.effective_threshold(),
+            gate.noise_floor_rms()
+        );
+        assert!(
+            gate.effective_threshold() > 0.006 && gate.effective_threshold() <= 0.025,
+            "unexpected adaptive threshold: {:.5}",
+            gate.effective_threshold()
+        );
+
+        // Very first quiet speech frame (0.018 RMS ≈ -35 dBFS) must wake in 0 frames.
+        assert_eq!(gate.process_rms(0.018), DtxDecision::TransmitAudio);
+        assert!(!gate.is_in_silence());
+
+        // Loud speech (0.12 RMS) for 1 second must not drag the noise floor upward.
+        let floor_before_speech = gate.noise_floor_rms();
+        for _ in 0..200 {
+            assert_eq!(gate.process_rms(0.12), DtxDecision::TransmitAudio);
+        }
+        assert!(
+            (gate.noise_floor_rms() - floor_before_speech).abs() < 1e-5,
+            "speech must not raise tracked noise floor ({:.5} -> {:.5})",
+            floor_before_speech,
+            gate.noise_floor_rms()
+        );
+    }
+
+    #[test]
+    fn adaptive_mic_clamps_ceiling_and_re_adapts_down_when_room_quiets() {
+        let mut gate = DtxGate::new(DtxConfig::microphone());
+
+        // Loud café ambient noise (0.020 RMS) must clamp at max_adaptive_threshold (0.025).
+        for _ in 0..600 {
+            let _ = gate.process_rms(0.020);
+        }
+        assert!(
+            (gate.effective_threshold() - 0.025).abs() < 1e-5,
+            "expected threshold clamped at 0.025, got {:.5}",
+            gate.effective_threshold()
+        );
+
+        // When the room becomes quiet (0.0005 RMS), floor adapts downward quickly (< 1s).
+        for _ in 0..200 {
+            let _ = gate.process_rms(0.0005);
+        }
+        assert!(
+            gate.effective_threshold() <= 0.0035,
+            "expected fast downward adaptation to base floor, got {:.5}",
+            gate.effective_threshold()
+        );
     }
 }

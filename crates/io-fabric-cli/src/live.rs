@@ -237,12 +237,17 @@ impl AudioTrackSender {
             Some(_) => (last_profile.codec(), last_profile.fec_enabled()),
             None => (codec, fec_enabled),
         };
+        let dtx_cfg = if track_id == TRACK_MIC_UPLINK {
+            DtxConfig::microphone()
+        } else {
+            DtxConfig::default()
+        };
         Self {
             track_id,
             channels,
             codec: effective_codec,
             dtx_enabled,
-            dtx: DtxGate::new(DtxConfig::default()),
+            dtx: DtxGate::new(dtx_cfg),
             fec_sender: FecAudioSender::new(usize::from(channels), effective_fec),
             live_profile,
             last_profile,
