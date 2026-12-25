@@ -86,6 +86,7 @@ struct AudioRtShared {
     dtx_silent: AtomicBool,
     dtx_wake_epoch: AtomicU64,
     jitter_us_ema: AtomicU32,
+    jitter_us_peak: AtomicU32,
     rate_ppm_offset: AtomicI32,
     last_push_ms: AtomicU64,
 }
@@ -103,6 +104,7 @@ impl AudioRtShared {
             dtx_silent: AtomicBool::new(false),
             dtx_wake_epoch: AtomicU64::new(0),
             jitter_us_ema: AtomicU32::new(0),
+            jitter_us_peak: AtomicU32::new(0),
             rate_ppm_offset: AtomicI32::new(0),
             last_push_ms: AtomicU64::new(NO_PUSH_SENTINEL),
         }
@@ -170,6 +172,9 @@ pub struct LockFreeAudioInput {
     last_seq: Option<u32>,
     last_arrival_us: Option<u64>,
     jitter_ema_us: f64,
+    jitter_peak_us: f64,
+    jitter_peak_hold: u32,
+    max_jitter_peak_us: f64,
     expected_interval_us: f64,
 }
 
@@ -191,18 +196,17 @@ impl LockFreeAudioInput {
         self.push_sequenced_s16le_bytes_us(seq, bytes, now_ms.saturating_mul(1_000));
     }
 
-    /// Push sequenced interleaved little-endian S16LE bytes stamped in microseconds.
-    ///
-    /// Drops duplicate or stale out-of-order packets, updates the asymmetric inter-arrival
-    /// jitter EMA on consecutive sequence numbers (`diff == 1`), clears DTX silence, and
-    /// writes whole channel-aligned frames into the SPSC ring without blocking.
-    pub fn push_sequenced_s16le_bytes_us(&mut self, seq: u32, bytes: &[u8], now_us: u64) {
-        if self.shared.revoked.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(diff) = self.accept_seq(seq) else {
-            return;
-        };
+    /// Update both the short-term jitter EMA (for telemetry) and a hold-then-decay
+    /// peak-jitter envelope so periodic Wi-Fi/BT coex stalls (e.g. 35–45 ms every 500 ms) keep
+    /// full playout headroom across the 600 ms hold window while decaying swiftly back to
+    /// `min_target_ms` (~1.1 s) when the link returns to clean Ethernet.
+    fn update_jitter_estimators(&mut self, diff: u32, now_us: u64) {
+        /// Ignore pauses longer than 120 ms (DTX wake / stream restart) when tracking peak jitter.
+        const MAX_ACTIVE_COEX_GAP_US: u64 = 120_000;
+        /// Hold peak jitter for 600 ms (120 × 5 ms packets) to bridge periodic 500–525 ms coex cycles.
+        const PEAK_HOLD_PACKETS: u32 = 120;
+        /// Fast exponential release after hold expires (~0.2% remaining after 100 clean packets).
+        const PEAK_DECAY_PER_PACKET: f64 = 0.94;
 
         if diff == 1
             && let Some(prev_us) = self.last_arrival_us
@@ -219,8 +223,43 @@ impl LockFreeAudioInput {
                 self.jitter_ema_us.round().max(0.0) as u32,
                 Ordering::Relaxed,
             );
+
+            if delta_us <= MAX_ACTIVE_COEX_GAP_US {
+                let clamped_dev = dev_us.min(self.max_jitter_peak_us);
+                if clamped_dev >= self.jitter_peak_us * 0.85 && clamped_dev >= 2_000.0 {
+                    self.jitter_peak_us = self.jitter_peak_us.max(clamped_dev);
+                    self.jitter_peak_hold = PEAK_HOLD_PACKETS;
+                } else if self.jitter_peak_hold > 0 {
+                    self.jitter_peak_hold -= 1;
+                } else {
+                    self.jitter_peak_us *= PEAK_DECAY_PER_PACKET;
+                    if self.jitter_peak_us < 100.0 {
+                        self.jitter_peak_us = 0.0;
+                    }
+                }
+                self.shared.jitter_us_peak.store(
+                    self.jitter_peak_us.round().max(0.0) as u32,
+                    Ordering::Relaxed,
+                );
+            }
         }
         self.last_arrival_us = Some(now_us);
+    }
+
+    /// Push sequenced interleaved little-endian S16LE bytes stamped in microseconds.
+    ///
+    /// Drops duplicate or stale out-of-order packets, updates the asymmetric inter-arrival
+    /// jitter EMA and peak envelope on consecutive sequence numbers (`diff == 1`), clears DTX
+    /// silence, and writes whole channel-aligned frames into the SPSC ring without blocking.
+    pub fn push_sequenced_s16le_bytes_us(&mut self, seq: u32, bytes: &[u8], now_us: u64) {
+        if self.shared.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(diff) = self.accept_seq(seq) else {
+            return;
+        };
+
+        self.update_jitter_estimators(diff, now_us);
 
         let sample_count = bytes.len() / 2;
         let frame_count = sample_count / self.channels;
@@ -298,23 +337,7 @@ impl LockFreeAudioInput {
             return;
         };
 
-        if diff == 1
-            && let Some(prev_us) = self.last_arrival_us
-        {
-            let delta_us = now_us.saturating_sub(prev_us);
-            let dev_us = (delta_us as f64 - self.expected_interval_us).abs();
-            let alpha = if dev_us > self.jitter_ema_us {
-                0.25
-            } else {
-                0.04
-            };
-            self.jitter_ema_us += alpha * (dev_us - self.jitter_ema_us);
-            self.shared.jitter_us_ema.store(
-                self.jitter_ema_us.round().max(0.0) as u32,
-                Ordering::Relaxed,
-            );
-        }
-        self.last_arrival_us = Some(now_us);
+        self.update_jitter_estimators(diff, now_us);
 
         self.push_s16le_samples(samples, now_us / 1_000);
     }
@@ -412,6 +435,9 @@ pub struct LockFreeAudioOutput {
     seen_dtx_wake_epoch: u64,
     pi_integral: f64,
     smoothed_target_frames: f64,
+    /// Click-free per-frame linear gain state slewing toward the caller's target gain (~10 ms full-scale).
+    current_gain: Option<f32>,
+    gain_slew_per_frame: f32,
     /// Pre-allocated scratch buffer for zero-allocation channel conversion.
     scratch: Vec<f32>,
 }
@@ -466,13 +492,22 @@ impl LockFreeAudioOutput {
             }
         }
 
-        // Update smoothly slewed adaptive target from inter-arrival jitter EMA.
-        let jitter_ms = f64::from(self.shared.jitter_us_ema.load(Ordering::Relaxed)) / 1_000.0;
+        // Update smoothly slewed adaptive target from inter-arrival jitter EMA and peak envelope.
+        let jitter_ema_ms = f64::from(self.shared.jitter_us_ema.load(Ordering::Relaxed)) / 1_000.0;
+        let jitter_peak_ms =
+            f64::from(self.shared.jitter_us_peak.load(Ordering::Relaxed)) / 1_000.0;
+        let effective_jitter_ms = (2.0 * jitter_ema_ms).max(jitter_peak_ms * 1.15);
         let min_ms = f64::from(self.config.min_target_ms);
         let max_ms = f64::from(self.config.max_target_ms).max(min_ms);
-        let desired_target_ms = (min_ms + 2.0 * jitter_ms).clamp(min_ms, max_ms);
+        let desired_target_ms = (min_ms + effective_jitter_ms).clamp(min_ms, max_ms);
         let desired_target_frames = (desired_target_ms * self.in_frames_per_ms).max(4.0);
-        self.smoothed_target_frames += 0.05 * (desired_target_frames - self.smoothed_target_frames);
+        let target_alpha = if desired_target_frames > self.smoothed_target_frames {
+            0.25
+        } else {
+            0.05
+        };
+        self.smoothed_target_frames +=
+            target_alpha * (desired_target_frames - self.smoothed_target_frames);
         let target_frames = self.smoothed_target_frames.round().max(4.0) as usize;
         self.shared
             .target_frames
@@ -550,6 +585,9 @@ impl LockFreeAudioOutput {
         self.shared.rate_ppm_offset.store(ppm, Ordering::Relaxed);
 
         let step = self.base_step * (1.0 + adjust);
+        let target_gain = if gain.is_finite() { gain.max(0.0) } else { 1.0 };
+        let mut active_gain = self.current_gain.unwrap_or(target_gain);
+        let max_delta = self.gain_slew_per_frame;
 
         for frame_idx in 0..out_frames {
             self.top_up_history();
@@ -557,11 +595,19 @@ impl LockFreeAudioOutput {
                 if !dtx_silent && !self.shared.dtx_silent.load(Ordering::Acquire) {
                     self.shared.underruns.fetch_add(1, Ordering::Relaxed);
                 }
+                self.current_gain = Some(active_gain);
                 self.reset_playback_state();
                 self.fade_to_silence_f32(&mut out[frame_idx * ch..]);
                 let rem = self.consumer.slots() / ch + self.buffered_ahead_frames();
                 self.shared.queued_frames.store(rem, Ordering::Relaxed);
                 return;
+            }
+
+            let diff_g = target_gain - active_gain;
+            if diff_g.abs() <= max_delta {
+                active_gain = target_gain;
+            } else {
+                active_gain += diff_g.signum() * max_delta;
             }
 
             let t = self.frac_pos;
@@ -579,7 +625,7 @@ impl LockFreeAudioOutput {
                             + (-p0 + p2) * t
                             + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
                             + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-                    let s = (cubic as f32 * gain).clamp(-1.0, 1.0);
+                    let s = (cubic as f32 * active_gain).clamp(-1.0, 1.0);
                     self.last_out[c] = s;
                     out[base + c] = s;
                 }
@@ -588,7 +634,7 @@ impl LockFreeAudioOutput {
                     let p1 = f64::from(self.hist[ch + c]);
                     let p2 = f64::from(self.hist[2 * ch + c]);
                     let lin = p1 + (p2 - p1) * t;
-                    let s = (lin as f32 * gain).clamp(-1.0, 1.0);
+                    let s = (lin as f32 * active_gain).clamp(-1.0, 1.0);
                     self.last_out[c] = s;
                     out[base + c] = s;
                 }
@@ -600,6 +646,7 @@ impl LockFreeAudioOutput {
                 self.advance_one_frame();
             }
         }
+        self.current_gain = Some(active_gain);
 
         let rem = self.consumer.slots() / ch + self.buffered_ahead_frames();
         self.shared.queued_frames.store(rem, Ordering::Relaxed);
@@ -826,8 +873,12 @@ pub fn lock_free_audio_pair(
         last_seq: None,
         last_arrival_us: None,
         jitter_ema_us: 0.0,
+        jitter_peak_us: 0.0,
+        jitter_peak_hold: 0,
+        max_jitter_peak_us: (f64::from(config.max_target_ms) * 1_000.0).max(1_000.0),
         expected_interval_us: (config.expected_packet_interval_ms * 1_000.0).max(1.0),
     };
+    let gain_slew_per_frame = 1.0 / (0.010 * out_rate as f32).max(1.0);
     let output = LockFreeAudioOutput {
         consumer,
         shared,
@@ -845,6 +896,8 @@ pub fn lock_free_audio_pair(
         seen_dtx_wake_epoch: 0,
         pi_integral: 0.0,
         smoothed_target_frames: min_target_frames as f64,
+        current_gain: None,
+        gain_slew_per_frame,
         scratch: vec![0.0; SCRATCH_FRAMES * ch],
     };
 
@@ -1544,5 +1597,99 @@ mod tests {
                 "unexpected deadman silence with cb_frames={cb_frames}"
             );
         }
+    }
+
+    #[test]
+    fn periodic_wifi_coex_stalls_hold_jitter_headroom_and_avoid_underruns() {
+        let cfg = AdaptiveJitterConfig::default();
+        let (mut input, mut output) = lock_free_audio_pair(48_000, 44_100, 2, cfg);
+        let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.4);
+        let cb_frames = 128usize;
+        let mut out = vec![0.0f32; cb_frames * 2];
+
+        // Simulate 3.5 seconds of 200 Hz packets with a periodic 35 ms Wi-Fi/BT coex stall every 500 ms.
+        let mut next_cb_us = 0.0f64;
+        let cb_step_us = (cb_frames as f64) * 1_000_000.0 / 44_100.0;
+        let mut underruns_after_first_stall = 0u64;
+        let mut captured_baseline = false;
+
+        for pkt_idx in 0u64..800 {
+            let nominal_us = pkt_idx * 5_000;
+            // Every 100 packets (500 ms), stall 7 consecutive packets by 35 ms then deliver in a burst.
+            let phase = pkt_idx % 100;
+            let arrival_us = if (20..27).contains(&phase) {
+                (pkt_idx - phase + 27) * 5_000
+            } else {
+                nominal_us
+            };
+            while next_cb_us <= arrival_us as f64 {
+                output.pull_f32_scaled(&mut out, 1.0, (next_cb_us / 1_000.0) as u64);
+                next_cb_us += cb_step_us;
+            }
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes_us(pkt_idx as u32, &pcm, arrival_us);
+
+            if pkt_idx == 250 && !captured_baseline {
+                underruns_after_first_stall = output.stats().base.underruns;
+                captured_baseline = true;
+            }
+        }
+
+        let stats = output.stats();
+        // Peak-jitter envelope must keep target >= 40 ms across the 500 ms coex cycle (40 * 48 = 1920 frames).
+        assert!(
+            stats.base.target_frames >= 1_900,
+            "expected adaptive target >= 40 ms during 500 ms coex stalls, got {} frames",
+            stats.base.target_frames
+        );
+        // After absorbing the initial stall to learn the channel, subsequent 500 ms coex stalls must produce 0 underruns.
+        assert_eq!(
+            stats.base.underruns - underruns_after_first_stall,
+            0,
+            "periodic 35 ms coex stalls caused post-warmup underruns"
+        );
+        assert_eq!(stats.base.deadman_silenced, 0);
+    }
+
+    #[test]
+    fn gain_step_slews_smoothly_without_zipper_click() {
+        let (mut input, mut output) =
+            lock_free_audio_pair(48_000, 48_000, 1, AdaptiveJitterConfig::default());
+        let mut tone = ToneGenerator::new(440.0, 48_000, 1, 0.5);
+        for seq in 0u32..40 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes(seq, &pcm, u64::from(seq) * 5);
+        }
+
+        // Prime and pull steady -6 dB tone.
+        let mut block_a = vec![0.0f32; 240];
+        output.pull_f32_scaled(&mut block_a, 0.501_187_2, 100);
+        // Step immediately to 0 dB unity gain and inspect transition smoothness.
+        let mut block_b = vec![0.0f32; 480];
+        output.pull_f32_scaled(&mut block_b, 1.0, 105);
+
+        let mut combined = Vec::with_capacity(block_a.len() + block_b.len());
+        combined.extend_from_slice(&block_a);
+        combined.extend_from_slice(&block_b);
+
+        // Second difference across the boundary must stay tiny (no instant zipper click).
+        let boundary = block_a.len();
+        let max_d2 = combined[boundary - 4..boundary + 32]
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_d2 < 0.01,
+            "gain transition produced zipper click (max |d2| = {max_d2})"
+        );
+        // After 10 ms (480 frames @ 48 kHz), output peak must have settled at unity (~0.5).
+        let tail_peak = block_b[360..]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tail_peak > 0.45,
+            "expected gain to reach unity within 10 ms (tail_peak={tail_peak})"
+        );
     }
 }
