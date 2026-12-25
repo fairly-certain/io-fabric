@@ -16,6 +16,8 @@ pub const AUDIO_PACKET_HEADER_LEN: usize = 20;
 pub const MAX_AUDIO_PACKET_PAYLOAD_LEN: usize = 1120;
 /// Packet flag marking a DTX sustained-silence keepalive packet.
 pub const FLAG_DTX_SILENCE: u16 = 0x0001;
+/// Packet flag marking an in-band piggyback FEC trailer (`IOA2`).
+pub const FLAG_HAS_FEC: u16 = 0x0002;
 
 const MAX_CHANNELS: usize = 8;
 const MAX_OVERLAP_FRAMES: usize = 64;
@@ -50,6 +52,8 @@ pub enum CodecError {
     PayloadTooLarge { len: usize, max: usize },
     #[error("invalid IMA-ADPCM payload: {0}")]
     InvalidAdpcmPayload(String),
+    #[error("invalid FEC payload: {0}")]
+    InvalidFecPayload(String),
 }
 
 /// Wire codec identifier carried inside `IOA2`/`IOA1` datagrams.
@@ -115,6 +119,11 @@ impl AudioPacket {
         (self.flags & FLAG_DTX_SILENCE) != 0
     }
 
+    /// Return `true` if `FLAG_HAS_FEC` is set on this packet.
+    pub const fn has_fec(&self) -> bool {
+        (self.flags & FLAG_HAS_FEC) != 0
+    }
+
     /// Encode this packet using `IOA2` framing.
     pub fn encode_ioa2(&self) -> Result<Bytes, CodecError> {
         self.encode_with_magic(IOA2_MAGIC)
@@ -122,6 +131,11 @@ impl AudioPacket {
 
     /// Encode this packet using legacy `IOA1` framing (requires [`AudioCodec::Pcm16`]).
     pub fn encode_ioa1(&self) -> Result<Bytes, CodecError> {
+        if self.has_fec() {
+            return Err(CodecError::InvalidFecPayload(
+                "FEC requires IOA2 framing".to_owned(),
+            ));
+        }
         if self.codec != AudioCodec::Pcm16 {
             return Err(CodecError::UnsupportedCodec(self.codec.wire_id()));
         }

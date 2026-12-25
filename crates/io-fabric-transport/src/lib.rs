@@ -15,6 +15,6 @@ pub use links::LinkStore;
 pub use quic::{FabricConnection, PeerPinPolicy, QuicPeer, TransportError};
 pub use store::{FileIdentityStore, TrustStore, default_config_dir};
 pub use wire::{
-    AUDIO_FLAG_DTX_SILENCE, AUDIO_FRAME_HEADER_LEN, AUDIO_MAGIC, AUDIO_MAGIC_V2, AudioFrame,
-    ControlMessage, MAX_AUDIO_PAYLOAD_LEN, WireCodec,
+    AUDIO_FLAG_DTX_SILENCE, AUDIO_FLAG_HAS_FEC, AUDIO_FRAME_HEADER_LEN, AUDIO_MAGIC,
+    AUDIO_MAGIC_V2, AudioFrame, ControlMessage, MAX_AUDIO_PAYLOAD_LEN, WireCodec,
 };
