@@ -173,7 +173,7 @@ pub struct LockFreeAudioInput {
     last_arrival_us: Option<u64>,
     jitter_ema_us: f64,
     jitter_peak_us: f64,
-    jitter_peak_hold: u32,
+    jitter_peak_hold_until_us: u64,
     max_jitter_peak_us: f64,
     expected_interval_us: f64,
 }
@@ -203,15 +203,23 @@ impl LockFreeAudioInput {
     fn update_jitter_estimators(&mut self, diff: u32, now_us: u64) {
         /// Ignore pauses longer than 120 ms (DTX wake / stream restart) when tracking peak jitter.
         const MAX_ACTIVE_COEX_GAP_US: u64 = 120_000;
-        /// Hold peak jitter for 600 ms (120 × 5 ms packets) to bridge periodic 500–525 ms coex cycles.
-        const PEAK_HOLD_PACKETS: u32 = 120;
+        /// Hold peak jitter for 600 ms in wall time (not packet count) so multi-packet bursts
+        /// after a 500–525 ms Wi-Fi/BT coex stall never eat into the hold window.
+        const PEAK_HOLD_US: u64 = 600_000;
         /// Fast exponential release after hold expires (~0.2% remaining after 100 clean packets).
         const PEAK_DECAY_PER_PACKET: f64 = 0.94;
 
         if diff == 1
             && let Some(prev_us) = self.last_arrival_us
         {
-            let delta_us = now_us.saturating_sub(prev_us);
+            if now_us < prev_us {
+                // Ignore backwards clock steps so we never fabricate a jitter spike or freeze
+                // peak-jitter release waiting for `now_us` to catch up to an old watermark.
+                self.jitter_peak_hold_until_us = self.jitter_peak_hold_until_us.min(now_us);
+                self.last_arrival_us = Some(now_us);
+                return;
+            }
+            let delta_us = now_us - prev_us;
             let dev_us = (delta_us as f64 - self.expected_interval_us).abs();
             let alpha = if dev_us > self.jitter_ema_us {
                 0.25
@@ -228,9 +236,9 @@ impl LockFreeAudioInput {
                 let clamped_dev = dev_us.min(self.max_jitter_peak_us);
                 if clamped_dev >= self.jitter_peak_us * 0.85 && clamped_dev >= 2_000.0 {
                     self.jitter_peak_us = self.jitter_peak_us.max(clamped_dev);
-                    self.jitter_peak_hold = PEAK_HOLD_PACKETS;
-                } else if self.jitter_peak_hold > 0 {
-                    self.jitter_peak_hold -= 1;
+                    self.jitter_peak_hold_until_us = now_us.saturating_add(PEAK_HOLD_US);
+                } else if now_us < self.jitter_peak_hold_until_us {
+                    // Hold steady across the 600 ms coex cycle window.
                 } else {
                     self.jitter_peak_us *= PEAK_DECAY_PER_PACKET;
                     if self.jitter_peak_us < 100.0 {
@@ -432,6 +440,9 @@ pub struct LockFreeAudioOutput {
     /// Last emitted sample per channel for click-free exponential decay to silence.
     last_out: Vec<f32>,
     primed: bool,
+    /// True only when priming directly out of a DTX silence wake (fast 15 ms onset); false for
+    /// post-underrun or cold-start re-priming which must build the full peak-jitter target.
+    dtx_waking: bool,
     seen_dtx_wake_epoch: u64,
     pi_integral: f64,
     smoothed_target_frames: f64,
@@ -492,52 +503,35 @@ impl LockFreeAudioOutput {
             }
         }
 
-        // Update smoothly slewed adaptive target from inter-arrival jitter EMA and peak envelope.
-        let jitter_ema_ms = f64::from(self.shared.jitter_us_ema.load(Ordering::Relaxed)) / 1_000.0;
-        let jitter_peak_ms =
-            f64::from(self.shared.jitter_us_peak.load(Ordering::Relaxed)) / 1_000.0;
-        let effective_jitter_ms = (2.0 * jitter_ema_ms).max(jitter_peak_ms * 1.15);
-        let min_ms = f64::from(self.config.min_target_ms);
-        let max_ms = f64::from(self.config.max_target_ms).max(min_ms);
-        let desired_target_ms = (min_ms + effective_jitter_ms).clamp(min_ms, max_ms);
-        let desired_target_frames = (desired_target_ms * self.in_frames_per_ms).max(4.0);
-        let target_alpha = if desired_target_frames > self.smoothed_target_frames {
-            0.25
-        } else {
-            0.05
-        };
-        self.smoothed_target_frames +=
-            target_alpha * (desired_target_frames - self.smoothed_target_frames);
-        let target_frames = self.smoothed_target_frames.round().max(4.0) as usize;
-        self.shared
-            .target_frames
-            .store(target_frames, Ordering::Relaxed);
-
         let avail_frames = self.consumer.slots() / ch + self.buffered_ahead_frames();
         self.shared
             .queued_frames
             .store(avail_frames, Ordering::Relaxed);
 
+        let min_ms = f64::from(self.config.min_target_ms);
+        let max_ms = f64::from(self.config.max_target_ms).max(min_ms);
         let callback_in_frames = (out_frames as f64 * self.base_step).ceil() as usize + 4;
         let dtx_preroll_frames = (10.0 * self.in_frames_per_ms).round().max(4.0) as usize;
         let min_target_frames = (min_ms * self.in_frames_per_ms).round().max(4.0) as usize;
         let pkt_in_frames = (self.config.expected_packet_interval_ms.max(0.0)
             * self.in_frames_per_ms)
             .ceil() as usize;
-        // Prime wakes at `min_target_frames` (~15 ms) rather than the full peak-jitter target
-        // (~55 ms) so exiting DTX silence starts speaking immediately while the PI controller
-        // smoothly rebuilds coex headroom behind the stream.
+        // Prime DTX silence wakes at `min_target_frames` (~15 ms) so speech starts immediately
+        // without first-syllable clipping, while post-underrun / non-DTX re-primes wait for full
+        // `target_frames` (~55 ms under coex stalls) so periodic Wi-Fi bursts never cause repeat
+        // dropouts.
         let wake_prime_threshold = min_target_frames
             .max(dtx_preroll_frames)
             .max(callback_in_frames.saturating_add(pkt_in_frames));
 
-        // Re-prime smoothly when exiting DTX silence if fewer than `wake_prime_threshold` frames
-        // are queued so a single wake packet never triggers an immediate underrun.
+        // Check DTX wake epoch BEFORE computing the target-frame snap so exiting DTX silence
+        // never triggers the non-DTX post-underrun target snap.
         let wake_epoch = self.shared.dtx_wake_epoch.load(Ordering::Acquire);
         if wake_epoch != self.seen_dtx_wake_epoch {
             self.seen_dtx_wake_epoch = wake_epoch;
             if avail_frames < wake_prime_threshold {
                 self.reset_playback_state();
+                self.dtx_waking = true;
                 self.shared
                     .queued_frames
                     .store(self.consumer.slots() / ch, Ordering::Relaxed);
@@ -545,10 +539,48 @@ impl LockFreeAudioOutput {
                 self.fade_to_silence_f32(out);
                 return;
             }
+            if !self.primed {
+                self.dtx_waking = true;
+            }
         }
 
+        // Update smoothly slewed adaptive target from inter-arrival jitter EMA and peak envelope.
+        let jitter_ema_ms = f64::from(self.shared.jitter_us_ema.load(Ordering::Relaxed)) / 1_000.0;
+        let jitter_peak_ms =
+            f64::from(self.shared.jitter_us_peak.load(Ordering::Relaxed)) / 1_000.0;
+        let effective_jitter_ms = (2.0 * jitter_ema_ms).max(jitter_peak_ms * 1.15);
+        let desired_target_ms = (min_ms + effective_jitter_ms).clamp(min_ms, max_ms);
+        let desired_target_frames = (desired_target_ms * self.in_frames_per_ms).max(4.0);
+        if !self.primed && !self.dtx_waking && desired_target_frames > self.smoothed_target_frames {
+            // While re-priming after an underrun, snap immediately up to the observed peak-jitter
+            // target so a burst stall builds full headroom on the first re-prime (no-op on clean
+            // Ethernet where `desired_target_ms == min_target_ms`).
+            self.smoothed_target_frames = desired_target_frames;
+        } else {
+            let target_alpha = if desired_target_frames > self.smoothed_target_frames {
+                0.25
+            } else {
+                0.05
+            };
+            self.smoothed_target_frames +=
+                target_alpha * (desired_target_frames - self.smoothed_target_frames);
+        }
+        let target_frames = self.smoothed_target_frames.round().max(4.0) as usize;
+        self.shared
+            .target_frames
+            .store(target_frames, Ordering::Relaxed);
+
+        let full_prime_threshold = target_frames
+            .max(dtx_preroll_frames)
+            .max(callback_in_frames.saturating_add(pkt_in_frames));
+
         if !self.primed {
-            if avail_frames < wake_prime_threshold {
+            let prime_threshold = if self.dtx_waking {
+                wake_prime_threshold
+            } else {
+                full_prime_threshold
+            };
+            if avail_frames < prime_threshold {
                 self.pi_integral = 0.0;
                 self.shared.rate_ppm_offset.store(0, Ordering::Relaxed);
                 self.fade_to_silence_f32(out);
@@ -559,6 +591,7 @@ impl LockFreeAudioOutput {
                 return;
             }
             self.primed = true;
+            self.dtx_waking = false;
         }
 
         self.top_up_history();
@@ -809,6 +842,7 @@ impl LockFreeAudioOutput {
 
     fn reset_playback_state(&mut self) {
         self.primed = false;
+        self.dtx_waking = false;
         self.hist_len = 0;
         self.frac_pos = 0.0;
         self.pi_integral = 0.0;
@@ -878,7 +912,7 @@ pub fn lock_free_audio_pair(
         last_arrival_us: None,
         jitter_ema_us: 0.0,
         jitter_peak_us: 0.0,
-        jitter_peak_hold: 0,
+        jitter_peak_hold_until_us: 0,
         max_jitter_peak_us: (f64::from(config.max_target_ms) * 1_000.0).max(1_000.0),
         expected_interval_us: (config.expected_packet_interval_ms * 1_000.0).max(1.0),
     };
@@ -897,6 +931,7 @@ pub fn lock_free_audio_pair(
         frac_pos: 0.0,
         last_out: vec![0.0; ch],
         primed: false,
+        dtx_waking: false,
         seen_dtx_wake_epoch: 0,
         pi_integral: 0.0,
         smoothed_target_frames: min_target_frames as f64,
@@ -1739,6 +1774,68 @@ mod tests {
         assert!(
             wake_energy > 0.1,
             "expected immediate DTX wake within 15 ms (min_target_ms), got peak={wake_energy}"
+        );
+    }
+
+    #[test]
+    fn periodic_35ms_coex_stalls_never_underrun_after_initial_adaptation() {
+        // Mirrors live macOS Wi-Fi+BT coex (35 ms radio stall every 500 ms) into a 44.1 kHz
+        // 128-frame Bluetooth output callback: after the first stall adapts target_frames to 55 ms
+        // and snaps re-priming to full target_frames, subsequent stalls over 7 s must cause 0
+        // additional underruns.
+        let (mut input, mut output) =
+            lock_free_audio_pair(48_000, 44_100, 2, AdaptiveJitterConfig::default());
+        let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.5);
+        let mut out = vec![0.0f32; 128 * 2];
+
+        let total_us: u64 = 7_000_000;
+        let cb_period_us: f64 = 128.0 * 1_000_000.0 / 44_100.0;
+        let mut next_cb_idx: u64 = 1;
+        let mut next_pkt_seq: u32 = 0;
+        let mut held: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut underruns_at_1s = None;
+
+        // Walk event-by-event across 7 s of 5 ms packets + 128-frame callbacks.
+        loop {
+            let pkt_send_us = u64::from(next_pkt_seq) * 5_000;
+            let cb_us = (next_cb_idx as f64 * cb_period_us).round() as u64;
+            let now_us = pkt_send_us.min(cb_us);
+            if now_us > total_us {
+                break;
+            }
+            if pkt_send_us <= cb_us {
+                let pcm = tone.next_s16le_bytes(240);
+                // Hold packets during [100..135] ms, [600..635] ms, [1100..1135] ms, ...
+                let phase_ms = (pkt_send_us / 1_000) % 500;
+                if (100..135).contains(&phase_ms) {
+                    held.push((next_pkt_seq, pcm));
+                } else {
+                    for (hseq, hpcm) in held.drain(..) {
+                        input.push_sequenced_s16le_bytes_us(hseq, &hpcm, pkt_send_us);
+                    }
+                    input.push_sequenced_s16le_bytes_us(next_pkt_seq, &pcm, pkt_send_us);
+                }
+                next_pkt_seq += 1;
+            } else {
+                output.pull_f32_scaled(&mut out, 1.0, cb_us / 1_000);
+                if underruns_at_1s.is_none() && cb_us >= 1_000_000 {
+                    underruns_at_1s = Some(output.stats().base.underruns);
+                }
+                next_cb_idx += 1;
+            }
+        }
+
+        let after_1s = output.stats().base.underruns - underruns_at_1s.unwrap_or(0);
+        assert!(
+            output.stats().base.target_frames >= 2_400,
+            "expected peak-jitter target >= 50 ms (2400 frames), got {}",
+            output.stats().base.target_frames
+        );
+        assert_eq!(
+            after_1s, 0,
+            "expected zero underruns after initial 1 s coex adaptation (total={}, at_1s={:?})",
+            output.stats().base.underruns,
+            underruns_at_1s
         );
     }
 }

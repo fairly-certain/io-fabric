@@ -120,14 +120,18 @@ pub(crate) fn resolve_tap_source_sample_rate_hz(
     target_rate_hz
 }
 
-/// Pure-Rust continuous-phase linear resampler converting `f32` stereo capture callbacks into
-/// fixed-size interleaved `S16LE` packets (for example 240 frames = 960 bytes at 48 kHz).
+/// Pure-Rust continuous-phase 4-point Catmull-Rom cubic resampler converting `f32` stereo capture
+/// callbacks into fixed-size interleaved `S16LE` packets (for example 240 frames = 960 bytes at
+/// 48 kHz). Zero heap allocations on the audio callback hot path beyond emitted packets.
 #[derive(Debug)]
 pub(crate) struct StereoCaptureResampler {
     ratio: f64,
     frame_samples: usize,
-    phase: f64,
-    prev: (f32, f32),
+    /// 4-frame sliding stereo history `[f0, f1, f2, f3]`; interpolates between `f1` and `f2`.
+    hist: [(f32, f32); 4],
+    hist_len: usize,
+    /// Fractional position in `[0.0, 1.0)` between `hist[1]` and `hist[2]`.
+    frac: f64,
     accum: Vec<i16>,
 }
 
@@ -141,16 +145,17 @@ impl StereoCaptureResampler {
         Self {
             ratio: f64::from(src) / f64::from(dst),
             frame_samples: frames,
-            phase: 0.0,
-            prev: (0.0, 0.0),
+            hist: [(0.0, 0.0); 4],
+            hist_len: 0,
+            frac: 0.0,
             accum: Vec::with_capacity(frames * 2 * 4),
         }
     }
 
     /// Push one callback buffer and invoke `on_frame` for each completed stereo `S16LE` packet.
     ///
-    /// Preserves fractional sample phase and the final sample across callback boundaries so
-    /// 44.1 kHz / 48 kHz / 96 kHz streams never click or drift.
+    /// Preserves fractional sample phase and 4-frame cubic history across arbitrary callback
+    /// boundaries so 44.1 kHz / 48 kHz / 96 kHz streams never click, drift, or lose dual-tone SNR.
     pub(crate) fn push_view(
         &mut self,
         view: StereoBufferView<'_>,
@@ -161,47 +166,83 @@ impl StereoCaptureResampler {
             return;
         }
         let samples_per_packet = self.frame_samples * 2;
-        let last_idx = (frames - 1) as f64;
 
-        while self.phase < last_idx {
-            let (s0, s1, frac) = if self.phase < 0.0 {
-                (self.prev, view.sample(0), (self.phase + 1.0) as f32)
-            } else {
-                let idx = self.phase as usize;
-                (
-                    view.sample(idx),
-                    view.sample(idx + 1),
-                    (self.phase - idx as f64) as f32,
-                )
-            };
-            let left = s0.0 + (s1.0 - s0.0) * frac;
-            let right = s0.1 + (s1.1 - s0.1) * frac;
-            self.accum.push(f32_to_i16(left));
-            self.accum.push(f32_to_i16(right));
-            self.phase += self.ratio;
-
-            if self.accum.len() >= samples_per_packet {
-                let mut bytes = Vec::with_capacity(samples_per_packet * 2);
-                for sample in self.accum.drain(..samples_per_packet) {
-                    bytes.extend_from_slice(&sample.to_le_bytes());
+        for idx in 0..frames {
+            let raw = view.sample(idx);
+            let sample = (sanitize_f32(raw.0), sanitize_f32(raw.1));
+            if self.hist_len < 4 {
+                self.hist[self.hist_len] = sample;
+                self.hist_len += 1;
+                if self.hist_len < 3 {
+                    continue;
                 }
-                on_frame(bytes);
+                // Duplicate f0 into hist[0] so t = 0 starts cleanly on the very first sample.
+                self.hist[3] = self.hist[2];
+                self.hist[2] = self.hist[1];
+                self.hist[1] = self.hist[0];
+                self.hist_len = 4;
+            } else {
+                self.hist.copy_within(1..4, 0);
+                self.hist[3] = sample;
             }
-        }
 
-        self.prev = view.sample(frames - 1);
-        self.phase -= frames as f64;
+            while self.frac < 1.0 {
+                let left = catmull_rom(
+                    self.hist[0].0,
+                    self.hist[1].0,
+                    self.hist[2].0,
+                    self.hist[3].0,
+                    self.frac,
+                );
+                let right = catmull_rom(
+                    self.hist[0].1,
+                    self.hist[1].1,
+                    self.hist[2].1,
+                    self.hist[3].1,
+                    self.frac,
+                );
+                self.accum.push(f64_to_i16(left));
+                self.accum.push(f64_to_i16(right));
+                self.frac += self.ratio;
+
+                if self.accum.len() >= samples_per_packet {
+                    let mut bytes = Vec::with_capacity(samples_per_packet * 2);
+                    for s in self.accum.drain(..samples_per_packet) {
+                        bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    on_frame(bytes);
+                }
+            }
+            self.frac -= 1.0;
+        }
     }
 }
 
 #[inline]
-fn f32_to_i16(sample: f32) -> i16 {
+fn sanitize_f32(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+#[inline]
+fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f64) -> f64 {
+    let p0 = f64::from(p0);
+    let p1 = f64::from(p1);
+    let p2 = f64::from(p2);
+    let p3 = f64::from(p3);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+#[inline]
+fn f64_to_i16(sample: f64) -> i16 {
     if !sample.is_finite() {
         return 0;
     }
-    (sample.clamp(-1.0, 1.0) * 32_767.0)
-        .round()
-        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+    (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
 }
 
 /// Live macOS 14.2+ `CoreAudio` Process Tap system-audio capture streaming interleaved stereo
@@ -1173,6 +1214,8 @@ mod tests {
             0.0,
             0.0,
             0.0,
+            0.0,
+            0.0,
         ];
         let mut packets = Vec::new();
         resampler.push_view(StereoBufferView::interleaved(&input, 2), |p| {
@@ -1184,6 +1227,50 @@ mod tests {
         assert_eq!(frames[1], (0, 32_767));
         assert_eq!(frames[2], (-32_767, 0));
         assert_eq!(frames[3], (0, 0));
+    }
+
+    #[test]
+    fn catmull_rom_44k1_to_48k_dual_tone_exceeds_75db_snr() {
+        let src_rate = 44_100_u32;
+        let dst_rate = 48_000_u32;
+        let mut resampler = StereoCaptureResampler::new(src_rate, dst_rate, 240);
+        let mut packets = Vec::new();
+        let total_src_frames = 22_050_usize; // 0.5 s
+        let mut cursor = 0_usize;
+        while cursor < total_src_frames {
+            let chunk = 197.min(total_src_frames - cursor);
+            let mut interleaved = Vec::with_capacity(chunk * 2);
+            for i in 0..chunk {
+                let t = (cursor + i) as f64 / f64::from(src_rate);
+                let s = (0.25 * (f64::from(TAU) * 440.0 * t).sin()
+                    + 0.25 * (f64::from(TAU) * 1_000.0 * t).sin()) as f32;
+                interleaved.push(s);
+                interleaved.push(s);
+            }
+            cursor += chunk;
+            resampler.push_view(StereoBufferView::interleaved(&interleaved, 2), |p| {
+                packets.push(p);
+            });
+        }
+        let frames = decode_stereo_s16(&packets);
+        assert!(frames.len() >= 20_000);
+        // Compare steady-state slice [1000..19000] against ideal 48 kHz dual tone.
+        let mut sig_pow = 0.0_f64;
+        let mut err_pow = 0.0_f64;
+        for (idx, &(l, _)) in frames[1_000..19_000].iter().enumerate() {
+            let out_idx = idx + 1_000;
+            let t = out_idx as f64 / f64::from(dst_rate);
+            let ideal = 0.25 * (f64::from(TAU) * 440.0 * t).sin()
+                + 0.25 * (f64::from(TAU) * 1_000.0 * t).sin();
+            let got = f64::from(l) / 32_767.0;
+            sig_pow += ideal * ideal;
+            err_pow += (got - ideal) * (got - ideal);
+        }
+        let snr_db = 10.0 * (sig_pow / err_pow.max(1e-18)).log10();
+        assert!(
+            snr_db > 75.0,
+            "expected Catmull-Rom 44.1->48 kHz dual-tone SNR > 75 dB, got {snr_db:.2} dB"
+        );
     }
 
     #[test]
