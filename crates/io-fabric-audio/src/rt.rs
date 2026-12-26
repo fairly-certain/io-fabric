@@ -1832,7 +1832,8 @@ mod tests {
             output.stats().base.target_frames
         );
         assert_eq!(
-            after_1s, 0,
+            after_1s,
+            0,
             "expected zero underruns after initial 1 s coex adaptation (total={}, at_1s={:?})",
             output.stats().base.underruns,
             underruns_at_1s
