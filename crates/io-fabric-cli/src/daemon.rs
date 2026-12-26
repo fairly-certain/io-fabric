@@ -5,7 +5,7 @@
 //! - Supervised auto-reconnecting peer links (sleep/wake/Wi-Fi recovery)
 //! - Periodic & on-demand hot-plug peripheral discovery
 
-use crate::live::{LiveGainControl, LivePatchConfig, run_connected_session};
+use crate::live::{LiveAudioSuspend, LiveGainControl, LivePatchConfig, run_connected_session};
 #[cfg(target_os = "linux")]
 use io_fabric_actuators::{AudioWatchEvent, LinuxAudioWatcher};
 use io_fabric_actuators::{
@@ -19,8 +19,8 @@ use io_fabric_audio::AudioCodec as WireAudioCodec;
 use io_fabric_client::default_socket_path;
 use io_fabric_protocol::{
     AudioCodec, CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus, EndpointId,
-    EndpointKind, IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot,
-    PeerLinkSpec, PeerLinkState, RoutingPolicy,
+    EndpointKind, IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES, OsKind, PeerAudioSuspension, PeerId,
+    PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, RoutingPolicy,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use io_fabric_protocol::{BluetoothDeviceInfo, EndpointDescriptor};
@@ -46,6 +46,17 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 /// Default gain reduction applied to unfocused unpinned peers on `FocusPeer` (-6.0 dB).
 pub(crate) const DEFAULT_UNFOCUSED_DUCK_TENTHS_DB: i16 = -60;
 
+/// Bounds for `DaemonRequest::SuspendPeerAudio` TTL leases.
+const MIN_SUSPEND_TTL_MS: u64 = 100;
+const MAX_SUSPEND_TTL_MS: u64 = 300_000;
+const MAX_SUSPEND_HOLDER_LEN: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct AudioSuspensionEntry {
+    expires_at: Instant,
+    token: u64,
+}
+
 /// Runtime options for `io-fabric daemon`.
 #[derive(Clone, Debug)]
 pub(crate) struct DaemonConfig {
@@ -66,6 +77,7 @@ pub(crate) struct DaemonConfig {
 struct ManagedPeer {
     snapshot: PeerLinkSnapshot,
     live_gain: LiveGainControl,
+    live_suspend: LiveAudioSuspend,
     send_mic: bool,
     cancel: Arc<AtomicBool>,
     task: JoinHandle<()>,
@@ -86,6 +98,8 @@ struct DaemonState {
     active_call_clients: Vec<String>,
     os_call_busy_endpoints: Vec<(PeerId, EndpointId)>,
     os_call_pinned_peer: Option<PeerId>,
+    audio_suspensions: BTreeMap<(PeerId, String), AudioSuspensionEntry>,
+    next_suspension_token: u64,
     peers: BTreeMap<PeerId, ManagedPeer>,
     quic: Arc<QuicPeer>,
     shutdown: Arc<Notify>,
@@ -93,6 +107,7 @@ struct DaemonState {
 
 impl DaemonState {
     fn snapshot(&self) -> DaemonStatus {
+        let now = Instant::now();
         let trusted_peers = self.trust_store.load().unwrap_or_default();
         let peers = self.peers.values().map(|p| p.snapshot.clone()).collect();
         let mut pinned_rules = self.arbiter.pinned_rules().clone();
@@ -103,6 +118,21 @@ impl DaemonState {
                 .entry("os-call".to_owned())
                 .or_insert_with(|| peer.clone());
         }
+        let suspended_audio = self
+            .audio_suspensions
+            .iter()
+            .filter_map(|((peer_id, holder), entry)| {
+                let remaining = entry.expires_at.checked_duration_since(now)?;
+                if remaining.is_zero() {
+                    return None;
+                }
+                Some(PeerAudioSuspension {
+                    peer_id: peer_id.clone(),
+                    holder: holder.clone(),
+                    remaining_ms: remaining.as_millis() as u64,
+                })
+            })
+            .collect();
         DaemonStatus {
             protocol_version: IPC_PROTOCOL_VERSION,
             local_fingerprint: self.local_fingerprint.clone(),
@@ -115,6 +145,72 @@ impl DaemonState {
             pinned_rules,
             active_call_clients: self.active_call_clients.clone(),
             active_leases: Vec::new(),
+            suspended_audio,
+        }
+    }
+
+    fn is_peer_audio_suspended(&self, peer_id: &PeerId, now: Instant) -> bool {
+        self.audio_suspensions
+            .iter()
+            .any(|((pid, _), entry)| pid == peer_id && entry.expires_at > now)
+    }
+
+    fn sync_peer_suspensions(&self, now: Instant) {
+        for (peer_id, managed) in &self.peers {
+            managed
+                .live_suspend
+                .set(self.is_peer_audio_suspended(peer_id, now));
+        }
+    }
+
+    fn evict_expired_suspensions(&mut self, now: Instant) {
+        let before = self.audio_suspensions.len();
+        self.audio_suspensions
+            .retain(|_, entry| entry.expires_at > now);
+        if self.audio_suspensions.len() != before {
+            self.sync_peer_suspensions(now);
+        }
+    }
+
+    fn install_audio_suspension(
+        &mut self,
+        peer_id: PeerId,
+        holder: String,
+        ttl_ms: u64,
+        now: Instant,
+    ) -> (u64, Instant) {
+        self.evict_expired_suspensions(now);
+        self.next_suspension_token = self.next_suspension_token.wrapping_add(1);
+        let token = self.next_suspension_token;
+        let clamped_ms = ttl_ms.clamp(MIN_SUSPEND_TTL_MS, MAX_SUSPEND_TTL_MS);
+        let expires_at = now + Duration::from_millis(clamped_ms);
+        self.audio_suspensions.insert(
+            (peer_id, holder),
+            AudioSuspensionEntry { expires_at, token },
+        );
+        self.sync_peer_suspensions(now);
+        (token, expires_at)
+    }
+
+    fn remove_audio_suspension(
+        &mut self,
+        peer_id: &PeerId,
+        holder: &str,
+        expected_token: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let key = (peer_id.clone(), holder.to_owned());
+        let matches = match (self.audio_suspensions.get(&key), expected_token) {
+            (Some(entry), Some(tok)) => entry.token == tok,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if matches {
+            self.audio_suspensions.remove(&key);
+            self.sync_peer_suspensions(now);
+            true
+        } else {
+            false
         }
     }
 
@@ -278,6 +374,8 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         active_call_clients: Vec::new(),
         os_call_busy_endpoints: Vec::new(),
         os_call_pinned_peer: None,
+        audio_suspensions: BTreeMap::new(),
+        next_suspension_token: 0,
         peers: BTreeMap::new(),
         quic: Arc::clone(&quic),
         shutdown: Arc::clone(&shutdown),
@@ -339,7 +437,9 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         }
     });
 
-    // 3. Main loop: Unix IPC accept + Ctrl-C / RPC Shutdown.
+    // 3. Main loop: Unix IPC accept + TTL suspension expiry + Ctrl-C / RPC Shutdown.
+    let mut suspend_tick = tokio::time::interval(Duration::from_millis(250));
+    suspend_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -349,6 +449,9 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             () = shutdown.notified() => {
                 println!("io-fabric daemon shutting down (RPC)...");
                 break;
+            }
+            _ = suspend_tick.tick() => {
+                state.lock().await.evict_expired_suspensions(Instant::now());
             }
             accepted = listener.accept() => {
                 if let Ok((stream, _)) = accepted {
@@ -421,15 +524,17 @@ async fn handle_inbound_quic(
         |m| m.peer_id.clone(),
     );
 
-    {
+    let initially_suspended = {
         let mut guard = state.lock().await;
         guard.arbiter.register_peer(peer_id.clone());
         if let Some(m) = &remote_manifest {
             guard.arbiter.register_manifest(m.clone());
         }
-    }
+        guard.is_peer_audio_suspended(&peer_id, Instant::now())
+    };
 
     let live_gain = LiveGainControl::new(0);
+    let live_suspend = LiveAudioSuspend::new(initially_suspended);
     let cancel = Arc::new(AtomicBool::new(false));
     let snapshot = PeerLinkSnapshot {
         peer_id: peer_id.clone(),
@@ -472,6 +577,7 @@ async fn handle_inbound_quic(
         live_reported_latency: None,
         remote_audio_gain_tenths_db: 0,
         live_gain: Some(live_gain.clone()),
+        live_suspend: Some(live_suspend.clone()),
         remote_latency_ms: None,
         dtx: true,
         fec: false,
@@ -524,11 +630,15 @@ async fn handle_inbound_quic(
     });
 
     let mut guard = state.lock().await;
+    // Re-sync after reacquiring the lock so any SuspendPeerAudio / ResumePeerAudio / TTL expiry
+    // that landed while spawning the session cannot be missed.
+    live_suspend.set(guard.is_peer_audio_suspended(&peer_id, Instant::now()));
     if let Some(old) = guard.peers.insert(
         peer_id,
         ManagedPeer {
             snapshot,
             live_gain,
+            live_suspend,
             send_mic: false,
             cancel,
             task,
@@ -547,6 +657,8 @@ fn install_supervised_peer_locked(
     let peer_id = spec.peer_id.clone();
     guard.arbiter.register_peer(peer_id.clone());
     let live_gain = LiveGainControl::new(spec.gain_tenths_db);
+    let live_suspend =
+        LiveAudioSuspend::new(guard.is_peer_audio_suspended(&peer_id, Instant::now()));
     let cancel = Arc::new(AtomicBool::new(false));
     let snapshot = PeerLinkSnapshot {
         peer_id: peer_id.clone(),
@@ -585,6 +697,7 @@ fn install_supervised_peer_locked(
         Arc::clone(state),
         quic,
         live_gain.clone(),
+        live_suspend.clone(),
         Arc::clone(&cancel),
     );
     if let Some(old) = guard.peers.insert(
@@ -592,6 +705,7 @@ fn install_supervised_peer_locked(
         ManagedPeer {
             snapshot,
             live_gain,
+            live_suspend,
             send_mic,
             cancel,
             task,
@@ -607,6 +721,7 @@ fn spawn_supervised_outbound(
     state: Arc<Mutex<DaemonState>>,
     quic: Arc<QuicPeer>,
     live_gain: LiveGainControl,
+    live_suspend: LiveAudioSuspend,
     cancel: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -696,6 +811,7 @@ fn spawn_supervised_outbound(
                         live_reported_latency: None,
                         remote_audio_gain_tenths_db: live_gain.get(),
                         live_gain: Some(live_gain.clone()),
+                        live_suspend: Some(live_suspend.clone()),
                         remote_latency_ms: None,
                         dtx: spec.dtx,
                         fec: spec.fec,
@@ -788,6 +904,7 @@ async fn handle_ipc_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
         return;
     }
 
+    let mut held_suspension: Option<(PeerId, String, u64, Instant)> = None;
     let response = if buf.len() > MAX_IPC_LINE_BYTES {
         DaemonResponse::Error {
             code: "REQUEST_TOO_LARGE".to_owned(),
@@ -795,6 +912,19 @@ async fn handle_ipc_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
         }
     } else {
         match serde_json::from_slice::<DaemonRequest>(&buf) {
+            Ok(DaemonRequest::SuspendPeerAudio {
+                peer_id,
+                holder,
+                ttl_ms,
+                hold_until_disconnect,
+            }) => {
+                let (resp, lease) =
+                    handle_suspend_peer_audio(&state, peer_id, holder, ttl_ms).await;
+                if hold_until_disconnect {
+                    held_suspension = lease;
+                }
+                resp
+            }
             Ok(req) => dispatch_request(req, &state).await,
             Err(e) => DaemonResponse::Error {
                 code: "INVALID_JSON".to_owned(),
@@ -808,6 +938,72 @@ async fn handle_ipc_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
         let _ = write_half.write_all(&out).await;
         let _ = write_half.flush().await;
     }
+
+    if let Some((peer_id, holder, token, expires_at)) = held_suspension {
+        let shutdown = Arc::clone(&state.lock().await.shutdown);
+        let mut raw_read = reader.into_inner().into_inner();
+        let mut eof_buf = [0u8; 16];
+        let deadline = tokio::time::Instant::from_std(expires_at);
+        loop {
+            tokio::select! {
+                () = shutdown.notified() => break,
+                () = tokio::time::sleep_until(deadline) => break,
+                res = raw_read.read(&mut eof_buf) => {
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+        state
+            .lock()
+            .await
+            .remove_audio_suspension(&peer_id, &holder, Some(token), Instant::now());
+    }
+}
+
+async fn handle_suspend_peer_audio(
+    state: &Arc<Mutex<DaemonState>>,
+    peer_id: PeerId,
+    holder: String,
+    ttl_ms: u64,
+) -> (DaemonResponse, Option<(PeerId, String, u64, Instant)>) {
+    let trimmed = holder.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SUSPEND_HOLDER_LEN {
+        return (
+            DaemonResponse::Error {
+                code: "INVALID_ARGUMENT".to_owned(),
+                message: format!(
+                    "suspension holder must be 1..={MAX_SUSPEND_HOLDER_LEN} bytes after trimming"
+                ),
+            },
+            None,
+        );
+    }
+    if ttl_ms == 0 {
+        return (
+            DaemonResponse::Error {
+                code: "INVALID_ARGUMENT".to_owned(),
+                message: "suspension ttl_ms must be greater than 0".to_owned(),
+            },
+            None,
+        );
+    }
+    let clean_holder = trimmed.to_owned();
+    let clamped_ms = ttl_ms.clamp(MIN_SUSPEND_TTL_MS, MAX_SUSPEND_TTL_MS);
+    let (token, expires_at) = state.lock().await.install_audio_suspension(
+        peer_id.clone(),
+        clean_holder.clone(),
+        clamped_ms,
+        Instant::now(),
+    );
+    (
+        DaemonResponse::Ack {
+            message: format!("suspended audio for {peer_id} ({clean_holder}, {clamped_ms}ms)"),
+        },
+        Some((peer_id, clean_holder, token, expires_at)),
+    )
 }
 
 async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -> DaemonResponse {
@@ -1039,6 +1235,34 @@ async fn dispatch_request(req: DaemonRequest, state: &Arc<Mutex<DaemonState>>) -
             let _ = guard.arbiter.revoke_lease(lease_id, &reason);
             DaemonResponse::Ack {
                 message: format!("revoked {lease_id}"),
+            }
+        }
+        DaemonRequest::SuspendPeerAudio {
+            peer_id,
+            holder,
+            ttl_ms,
+            ..
+        } => {
+            handle_suspend_peer_audio(state, peer_id, holder, ttl_ms)
+                .await
+                .0
+        }
+        DaemonRequest::ResumePeerAudio { peer_id, holder } => {
+            let clean_holder = holder.trim();
+            let removed = state.lock().await.remove_audio_suspension(
+                &peer_id,
+                clean_holder,
+                None,
+                Instant::now(),
+            );
+            if removed {
+                DaemonResponse::Ack {
+                    message: format!("resumed audio for {peer_id} ({clean_holder})"),
+                }
+            } else {
+                DaemonResponse::Ack {
+                    message: format!("no active audio suspension for {peer_id} ({clean_holder})"),
+                }
             }
         }
         DaemonRequest::Shutdown => {
@@ -1812,6 +2036,8 @@ mod tests {
             active_call_clients: Vec::new(),
             os_call_busy_endpoints: Vec::new(),
             os_call_pinned_peer: None,
+            audio_suspensions: BTreeMap::new(),
+            next_suspension_token: 0,
             peers: BTreeMap::new(),
             quic,
             shutdown: Arc::new(Notify::new()),
@@ -1849,6 +2075,7 @@ mod tests {
                     remote_manifest: None,
                 },
                 live_gain: LiveGainControl::new(0),
+                live_suspend: LiveAudioSuspend::new(false),
                 send_mic: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 task: tokio::spawn(std::future::pending()),
@@ -2163,5 +2390,105 @@ mod tests {
             }
             guard.quic.close();
         }
+    }
+
+    #[tokio::test]
+    async fn suspend_peer_audio_ttl_expiry_and_disconnect_auto_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("io-fabric.sock");
+        let cfg_dir = tmp.path().join("cfg");
+
+        let daemon_handle = tokio::spawn({
+            let sock = sock.clone();
+            let cfg_dir = cfg_dir.clone();
+            async move {
+                run_daemon(DaemonConfig {
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    config_dir: Some(cfg_dir),
+                    socket_path: Some(sock),
+                    allow_untrusted: true,
+                    accept_virtual_mic: false,
+                    accept_virtual_headphones: false,
+                    accept_reported_latency_ms: 240,
+                    reported_latency_offset_ms: 0,
+                    accept_capture_system_audio: false,
+                    unfocused_duck_tenths_db: DEFAULT_UNFOCUSED_DUCK_TENTHS_DB,
+                    enable_call_watcher: false,
+                    ignore_call_clients: Vec::new(),
+                })
+                .await
+                .unwrap();
+            }
+        });
+
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(sock.exists(), "daemon socket did not appear");
+
+        let peer_id = PeerId::new("actuallymaybe-linux").unwrap();
+        let client = UnixFabricClient::new(sock.clone());
+
+        // 1. Short TTL lease expires automatically without explicit ResumePeerAudio.
+        let pid_clone = peer_id.clone();
+        let client_c = client.clone();
+        tokio::task::spawn_blocking(move || {
+            client_c
+                .suspend_peer_audio(pid_clone, "somewhere-ttl".to_owned(), 150)
+                .unwrap();
+            let st = client_c.status().unwrap();
+            assert_eq!(st.suspended_audio.len(), 1);
+            assert_eq!(st.suspended_audio[0].holder, "somewhere-ttl");
+        })
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let client_c = client.clone();
+        tokio::task::spawn_blocking(move || {
+            let st = client_c.status().unwrap();
+            assert!(
+                st.suspended_audio.is_empty(),
+                "TTL suspension should auto-expire, got {:?}",
+                st.suspended_audio
+            );
+        })
+        .await
+        .unwrap();
+
+        // 2. Disconnect-bound guard resumes immediately on drop without waiting for 60s TTL.
+        let pid_clone = peer_id.clone();
+        let client_c = client.clone();
+        let guard = tokio::task::spawn_blocking(move || {
+            let g = client_c
+                .hold_peer_audio_suspension(pid_clone, "somewhere-session".to_owned(), 60_000)
+                .unwrap();
+            let st = client_c.status().unwrap();
+            assert_eq!(st.suspended_audio.len(), 1);
+            assert_eq!(st.suspended_audio[0].holder, "somewhere-session");
+            g
+        })
+        .await
+        .unwrap();
+
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let client_c = client.clone();
+        tokio::task::spawn_blocking(move || {
+            let st = client_c.status().unwrap();
+            assert!(
+                st.suspended_audio.is_empty(),
+                "disconnect-bound suspension must auto-resume immediately on EOF, got {:?}",
+                st.suspended_audio
+            );
+            client_c.call(&DaemonRequest::Shutdown).unwrap();
+        })
+        .await
+        .unwrap();
+
+        daemon_handle.await.unwrap();
     }
 }

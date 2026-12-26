@@ -128,6 +128,15 @@ pub struct PeerLinkSnapshot {
     pub remote_manifest: Option<CapabilityManifest>,
 }
 
+/// Active TTL-bounded peer audio suspension held by a co-resident client (for example a
+/// `Somewhere` / `plugged-in` screen-share session owning system audio for the same peer).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAudioSuspension {
+    pub peer_id: PeerId,
+    pub holder: String,
+    pub remaining_ms: u64,
+}
+
 /// Full point-in-time snapshot returned by `DaemonRequest::Status`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -143,6 +152,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub active_call_clients: Vec<String>,
     pub active_leases: Vec<ActiveLease>,
+    #[serde(default)]
+    pub suspended_audio: Vec<PeerAudioSuspension>,
 }
 
 /// Client-to-daemon JSON-line RPC request.
@@ -185,6 +196,24 @@ pub enum DaemonRequest {
     RevokeLease {
         lease_id: LeaseId,
         reason: String,
+    },
+    /// Temporarily suppress system-audio transmission and mute incoming system-audio playback
+    /// for `peer_id` while `holder` owns audio (for example during an active `Somewhere`
+    /// screen-share session). Auto-resumes when `ttl_ms` expires, when `ResumePeerAudio` is
+    /// called, or immediately on Unix socket EOF / `SHUT_WR` if `hold_until_disconnect` is
+    /// `true` (callers using `hold_until_disconnect` must keep the write half open while holding
+    /// the lease).
+    SuspendPeerAudio {
+        peer_id: PeerId,
+        holder: String,
+        ttl_ms: u64,
+        #[serde(default)]
+        hold_until_disconnect: bool,
+    },
+    /// Release a previously acquired [`Self::SuspendPeerAudio`] lease held by `holder`.
+    ResumePeerAudio {
+        peer_id: PeerId,
+        holder: String,
     },
     Shutdown,
 }

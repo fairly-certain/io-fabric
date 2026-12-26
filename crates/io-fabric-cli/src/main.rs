@@ -152,6 +152,7 @@ impl From<LiveAudioArgs> for LivePatchConfig {
             live_reported_latency: None,
             remote_audio_gain_tenths_db: a.gain_tenths_db,
             live_gain: None,
+            live_suspend: None,
             remote_latency_ms: None,
             dtx: a.dtx,
             fec: a.fec,

@@ -102,6 +102,52 @@ impl LiveGainControl {
     }
 }
 
+/// Lock-free + instant-notify live audio suspension handle shared between `io-fabric daemon`
+/// and a running [`run_connected_session`]. When suspended (for example while a co-resident
+/// `Somewhere` screen-share session holds a `SuspendPeerAudio` lease for the same peer), system
+/// audio capture transmission and incoming system audio playback are cleanly muted without
+/// dropping the QUIC session or affecting microphone routing.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveAudioSuspend {
+    suspended: Arc<AtomicBool>,
+    changed: Arc<Notify>,
+}
+
+impl LiveAudioSuspend {
+    pub(crate) fn new(initial: bool) -> Self {
+        Self {
+            suspended: Arc::new(AtomicBool::new(initial)),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set(&self, suspended: bool) {
+        let prev = self.suspended.swap(suspended, Ordering::AcqRel);
+        if prev != suspended {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+/// Tenths-of-dB gain value that maps to exact linear `0.0` via `tenths_db_to_linear`.
+const MUTED_GAIN_TENTHS_DB: i16 = -1_000;
+
+/// Effective playback gain taking [`LiveAudioSuspend`] into account.
+fn effective_playback_gain_tenths_db(
+    live_gain: &LiveGainControl,
+    live_suspend: &LiveAudioSuspend,
+) -> i16 {
+    if live_suspend.is_suspended() {
+        MUTED_GAIN_TENTHS_DB
+    } else {
+        live_gain.get()
+    }
+}
+
 /// Human-readable display label for a [`LinkProfile`].
 pub(crate) const fn profile_display_name(profile: LinkProfile) -> &'static str {
     match profile {
@@ -192,6 +238,8 @@ pub(crate) struct LivePatchConfig {
     pub(crate) remote_audio_gain_tenths_db: i16,
     /// Optional lock-free live gain handle for zero-reconnect ducking and `SetTrackGain` updates.
     pub(crate) live_gain: Option<LiveGainControl>,
+    /// Optional lock-free suspension handle for zero-reconnect `SuspendPeerAudio` leases.
+    pub(crate) live_suspend: Option<LiveAudioSuspend>,
     /// Optional shared live estimate of remote playback + one-way network latency in ms,
     /// updated from incoming `LinkFeedback` so Linux virtual playback sinks (e.g. `PipeWire`
     /// `"IO Fabric Headphones"`) can advertise live lip-sync latency without locking.
@@ -220,6 +268,7 @@ struct AudioTrackSender {
     dtx: DtxGate,
     fec_sender: FecAudioSender,
     live_profile: Option<LiveLinkProfile>,
+    live_suspend: Option<LiveAudioSuspend>,
     last_profile: LinkProfile,
     seq: u32,
 }
@@ -232,6 +281,7 @@ impl AudioTrackSender {
         dtx_enabled: bool,
         fec_enabled: bool,
         live_profile: Option<LiveLinkProfile>,
+        live_suspend: Option<LiveAudioSuspend>,
     ) -> Self {
         let last_profile = live_profile
             .as_ref()
@@ -253,6 +303,7 @@ impl AudioTrackSender {
             dtx: DtxGate::new(dtx_cfg),
             fec_sender: FecAudioSender::new(usize::from(channels), effective_fec),
             live_profile,
+            live_suspend,
             last_profile,
             seq: 0,
         }
@@ -272,6 +323,15 @@ impl AudioTrackSender {
         tx_count: &AtomicU64,
         dtx_suppressed: &AtomicU64,
     ) {
+        if self.track_id == TRACK_SYSTEM_AUDIO
+            && self
+                .live_suspend
+                .as_ref()
+                .is_some_and(LiveAudioSuspend::is_suspended)
+        {
+            self.fec_sender.on_dtx_silence();
+            return;
+        }
         if let Some(lp) = &self.live_profile {
             let profile = lp.get();
             if profile != self.last_profile {
@@ -598,6 +658,10 @@ where
         .live_gain
         .clone()
         .unwrap_or_else(|| LiveGainControl::new(cfg.remote_audio_gain_tenths_db));
+    let live_suspend = cfg
+        .live_suspend
+        .clone()
+        .unwrap_or_else(|| LiveAudioSuspend::new(false));
     let remote_latency_atomic = cfg
         .remote_latency_ms
         .clone()
@@ -615,7 +679,7 @@ where
         let pb = io_fabric_audio::macos::MacAudioPlayback::start(
             cfg.out_device.as_deref(),
             DEFAULT_SAMPLE_RATE_HZ,
-            live_gain.get(),
+            effective_playback_gain_tenths_db(&live_gain, &live_suspend),
             start,
         )
         .map_err(|e| format!("failed to open macOS CoreAudio output: {e}"))?;
@@ -636,22 +700,29 @@ where
     if let Some(pb) = &mac_playback {
         let pb_gain = Arc::clone(pb);
         let gain_ctrl = live_gain.clone();
+        let suspend_ctrl = live_suspend.clone();
         let running_gain = Arc::clone(&running);
         tasks.push(tokio::spawn(async move {
-            let mut last_gain = gain_ctrl.get();
+            let mut last_gain = effective_playback_gain_tenths_db(&gain_ctrl, &suspend_ctrl);
             pb_gain.set_gain_tenths_db(last_gain);
             while running_gain.load(Ordering::Acquire) {
-                let waiter = gain_ctrl.changed.notified();
-                tokio::pin!(waiter);
-                waiter.as_mut().enable();
-                let current = gain_ctrl.get();
+                let gain_wait = gain_ctrl.changed.notified();
+                let susp_wait = suspend_ctrl.changed.notified();
+                tokio::pin!(gain_wait);
+                tokio::pin!(susp_wait);
+                gain_wait.as_mut().enable();
+                susp_wait.as_mut().enable();
+                let current = effective_playback_gain_tenths_db(&gain_ctrl, &suspend_ctrl);
                 if current != last_gain {
                     pb_gain.set_gain_tenths_db(current);
                     last_gain = current;
                     continue;
                 }
-                waiter.await;
-                let updated = gain_ctrl.get();
+                tokio::select! {
+                    () = gain_wait => {}
+                    () = susp_wait => {}
+                }
+                let updated = effective_playback_gain_tenths_db(&gain_ctrl, &suspend_ctrl);
                 if updated != last_gain {
                     pb_gain.set_gain_tenths_db(updated);
                     last_gain = updated;
@@ -662,7 +733,14 @@ where
 
     // 1. Start local OS receivers first so virtual devices are warm before datagrams pump.
     spawn_platform_receivers(
-        &cfg, &live_gain, start, &running, stereo_out, mic_out, &mut tasks,
+        &cfg,
+        &live_gain,
+        &live_suspend,
+        start,
+        &running,
+        stereo_out,
+        mic_out,
+        &mut tasks,
     )
     .await?;
 
@@ -676,6 +754,7 @@ where
         let plc_stat = Arc::clone(&plc_concealed);
         let lost_stat = Arc::clone(&packets_lost);
         let dec_rx_stat = Arc::clone(&packets_received);
+        let rx_suspend = live_suspend.clone();
         #[cfg(target_os = "macos")]
         let mac_pb = mac_playback.clone();
         tasks.push(tokio::spawn(async move {
@@ -686,6 +765,7 @@ where
                 FecAudioReceiver::new(DEFAULT_SAMPLE_RATE_HZ, 2, DEFAULT_FRAME_SAMPLES);
             let mut mic_dec =
                 FecAudioReceiver::new(DEFAULT_SAMPLE_RATE_HZ, 1, DEFAULT_FRAME_SAMPLES);
+            let mut was_suspended = rx_suspend.is_suspended();
             let mut flush_tick = tokio::time::interval(Duration::from_millis(5));
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -736,6 +816,22 @@ where
                             WireCodec::Opus => continue,
                         };
                         if frame.track_id == TRACK_SYSTEM_AUDIO {
+                            if rx_suspend.is_suspended() {
+                                if !was_suspended {
+                                    stereo_reorder.reset();
+                                    was_suspended = true;
+                                }
+                                continue;
+                            }
+                            if was_suspended {
+                                stereo_reorder.reset();
+                                stereo_dec = FecAudioReceiver::new(
+                                    DEFAULT_SAMPLE_RATE_HZ,
+                                    2,
+                                    DEFAULT_FRAME_SAMPLES,
+                                );
+                                was_suspended = false;
+                            }
                             stereo_reorder.push_and_drain_with_flags(
                                 frame.seq,
                                 codec,
@@ -782,19 +878,26 @@ where
                     }
                     _ = flush_tick.tick(), if stereo_reorder.buffered_count() > 0 || mic_reorder.buffered_count() > 0 => {
                         let now_ms = start.elapsed().as_millis() as u64;
-                        stereo_reorder.flush_expired(now_ms, |pkt| {
-                            #[cfg(target_os = "macos")]
-                            if let Some(pb) = &mac_pb {
-                                deliver_ordered_to_mac_playback(
-                                    pkt,
-                                    &mut stereo_dec,
-                                    pb,
-                                    now_ms,
-                                );
-                                return;
+                        if rx_suspend.is_suspended() {
+                            if !was_suspended {
+                                stereo_reorder.reset();
+                                was_suspended = true;
                             }
-                            deliver_ordered_to_ring(pkt, &mut stereo_dec, &mut stereo_in, now_ms);
-                        });
+                        } else {
+                            stereo_reorder.flush_expired(now_ms, |pkt| {
+                                #[cfg(target_os = "macos")]
+                                if let Some(pb) = &mac_pb {
+                                    deliver_ordered_to_mac_playback(
+                                        pkt,
+                                        &mut stereo_dec,
+                                        pb,
+                                        now_ms,
+                                    );
+                                    return;
+                                }
+                                deliver_ordered_to_ring(pkt, &mut stereo_dec, &mut stereo_in, now_ms);
+                            });
+                        }
                         mic_reorder.flush_expired(now_ms, |pkt| {
                             deliver_ordered_to_ring(pkt, &mut mic_dec, &mut mic_in, now_ms);
                         });
@@ -1024,11 +1127,19 @@ where
         let codec = cfg.codec;
         let fec = cfg.fec;
         let sender_profile = live_profile.clone();
+        let sender_suspend = live_suspend.clone();
         tasks.push(tokio::spawn(async move {
             let mut tone_gen =
                 ToneGenerator::new(440.0, DEFAULT_SAMPLE_RATE_HZ, usize::from(channels), 0.15);
-            let mut sender =
-                AudioTrackSender::new(track_id, channels, codec, false, fec, sender_profile);
+            let mut sender = AudioTrackSender::new(
+                track_id,
+                channels,
+                codec,
+                false,
+                fec,
+                sender_profile,
+                Some(sender_suspend),
+            );
             let mut ticker = tokio::time::interval(Duration::from_millis(5));
             while running_tx.load(Ordering::Acquire) {
                 ticker.tick().await;
@@ -1041,6 +1152,7 @@ where
             &conn,
             &cfg,
             &live_reported_latency,
+            &live_suspend,
             &running,
             &tx_packets,
             &dtx_suppressed,
@@ -1179,6 +1291,7 @@ async fn spawn_platform_senders(
     conn: &FabricConnection,
     cfg: &LivePatchConfig,
     live_reported_latency: &LiveReportedLatency,
+    live_suspend: &LiveAudioSuspend,
     running: &Arc<AtomicBool>,
     tx_packets: &Arc<AtomicU64>,
     dtx_suppressed: &Arc<AtomicU64>,
@@ -1214,13 +1327,21 @@ async fn spawn_platform_senders(
         let tx_count = Arc::clone(tx_packets);
         let dtx_count = Arc::clone(dtx_suppressed);
         let sender_profile = live_profile.cloned();
+        let sender_suspend = live_suspend.clone();
         let codec = cfg.codec;
         let dtx = cfg.dtx;
         let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2 * 2]; // 5 ms stereo S16LE = 960 B
-            let mut sender =
-                AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec, sender_profile);
+            let mut sender = AudioTrackSender::new(
+                TRACK_SYSTEM_AUDIO,
+                2,
+                codec,
+                dtx,
+                fec,
+                sender_profile,
+                Some(sender_suspend),
+            );
             while running_tx.load(Ordering::Acquire) {
                 if sink.read_exact(&mut buf).await.is_err() {
                     break;
@@ -1274,13 +1395,21 @@ async fn spawn_platform_senders(
         let tx_count = Arc::clone(tx_packets);
         let dtx_count = Arc::clone(dtx_suppressed);
         let sender_profile = live_profile.cloned();
+        let sender_suspend = live_suspend.clone();
         let codec = cfg.codec;
         let dtx = cfg.dtx;
         let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2 * 2]; // 5 ms stereo S16LE = 960 B
-            let mut sender =
-                AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec, sender_profile);
+            let mut sender = AudioTrackSender::new(
+                TRACK_SYSTEM_AUDIO,
+                2,
+                codec,
+                dtx,
+                fec,
+                sender_profile,
+                Some(sender_suspend),
+            );
             while running_tx.load(Ordering::Acquire) {
                 if cap.read_exact(&mut buf).await.is_err() {
                     break;
@@ -1305,7 +1434,7 @@ async fn spawn_platform_senders(
         tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; DEFAULT_FRAME_SAMPLES * 2]; // 5 ms mono S16LE = 480 B
             let mut sender =
-                AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx, fec, sender_profile);
+                AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx, fec, sender_profile, None);
             while running_tx.load(Ordering::Acquire) {
                 if cap.read_exact(&mut buf).await.is_err() {
                     break;
@@ -1323,6 +1452,7 @@ async fn spawn_platform_senders(
     conn: &FabricConnection,
     cfg: &LivePatchConfig,
     _live_reported_latency: &LiveReportedLatency,
+    live_suspend: &LiveAudioSuspend,
     running: &Arc<AtomicBool>,
     tx_packets: &Arc<AtomicU64>,
     dtx_suppressed: &Arc<AtomicU64>,
@@ -1353,7 +1483,7 @@ async fn spawn_platform_senders(
         let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
             let mut sender =
-                AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx, fec, sender_profile);
+                AudioTrackSender::new(TRACK_MIC_UPLINK, 1, codec, dtx, fec, sender_profile, None);
             while running_tx.load(Ordering::Acquire) {
                 let Some(pcm) = cap.recv_frame().await else {
                     break;
@@ -1389,12 +1519,20 @@ async fn spawn_platform_senders(
         let tx_count = Arc::clone(tx_packets);
         let dtx_count = Arc::clone(dtx_suppressed);
         let sender_profile = live_profile.cloned();
+        let sender_suspend = live_suspend.clone();
         let codec = cfg.codec;
         let dtx = cfg.dtx;
         let fec = cfg.fec;
         tasks.push(tokio::spawn(async move {
-            let mut sender =
-                AudioTrackSender::new(TRACK_SYSTEM_AUDIO, 2, codec, dtx, fec, sender_profile);
+            let mut sender = AudioTrackSender::new(
+                TRACK_SYSTEM_AUDIO,
+                2,
+                codec,
+                dtx,
+                fec,
+                sender_profile,
+                Some(sender_suspend),
+            );
             let mut silence_frames: u32 = 0;
             let mut silence_diag_armed = true;
             while running_tx.load(Ordering::Acquire) {
@@ -1429,6 +1567,7 @@ async fn spawn_platform_senders(
     _conn: &FabricConnection,
     _cfg: &LivePatchConfig,
     _live_reported_latency: &LiveReportedLatency,
+    _live_suspend: &LiveAudioSuspend,
     _running: &Arc<AtomicBool>,
     _tx_packets: &Arc<AtomicU64>,
     _dtx_suppressed: &Arc<AtomicU64>,
@@ -1439,9 +1578,11 @@ async fn spawn_platform_senders(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
     live_gain: &LiveGainControl,
+    live_suspend: &LiveAudioSuspend,
     start: Instant,
     running: &Arc<AtomicBool>,
     mut stereo_out: LockFreeAudioOutput,
@@ -1457,9 +1598,10 @@ async fn spawn_platform_receivers(
                 .map_err(|e| format!("failed to start Linux playback: {e}"))?;
         let running_p = Arc::clone(running);
         let live_gain = live_gain.clone();
+        let live_suspend = live_suspend.clone();
         tasks.push(tokio::spawn(async move {
             let mut mixer = AudioMixer::default();
-            let mut last_gain = live_gain.get();
+            let mut last_gain = effective_playback_gain_tenths_db(&live_gain, &live_suspend);
             mixer.set_track_gain(TRACK_SYSTEM_AUDIO, last_gain);
             let mut raw = vec![0i16; DEFAULT_FRAME_SAMPLES * 2];
             let mut out_pcm = vec![0i16; DEFAULT_FRAME_SAMPLES * 2];
@@ -1467,7 +1609,7 @@ async fn spawn_platform_receivers(
             let mut ticker = tokio::time::interval(Duration::from_millis(5));
             while running_p.load(Ordering::Acquire) {
                 ticker.tick().await;
-                let current_gain = live_gain.get();
+                let current_gain = effective_playback_gain_tenths_db(&live_gain, &live_suspend);
                 if current_gain != last_gain {
                     mixer.set_track_gain(TRACK_SYSTEM_AUDIO, current_gain);
                     last_gain = current_gain;
@@ -1522,10 +1664,11 @@ async fn spawn_platform_receivers(
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clippy::unused_async)]
+#[allow(clippy::too_many_arguments, clippy::unused_async)]
 async fn spawn_platform_receivers(
     cfg: &LivePatchConfig,
     _live_gain: &LiveGainControl,
+    _live_suspend: &LiveAudioSuspend,
     _start: Instant,
     _running: &Arc<AtomicBool>,
     _stereo_out: LockFreeAudioOutput,
@@ -1541,9 +1684,11 @@ async fn spawn_platform_receivers(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
 async fn spawn_platform_receivers(
     _cfg: &LivePatchConfig,
     _live_gain: &LiveGainControl,
+    _live_suspend: &LiveAudioSuspend,
     _start: Instant,
     _running: &Arc<AtomicBool>,
     _stereo_out: LockFreeAudioOutput,
@@ -1735,6 +1880,7 @@ mod tests {
             live_reported_latency: None,
             remote_audio_gain_tenths_db: 0,
             live_gain: None,
+            live_suspend: None,
             remote_latency_ms: Some(Arc::clone(&remote_lat)),
             dtx: false,
             fec: false,

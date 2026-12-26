@@ -16,7 +16,7 @@ pub mod ring;
 pub mod rt;
 pub mod tone;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "tokio-io"))]
 pub mod linux;
 #[cfg(all(target_os = "linux", feature = "pipewire-native"))]
 pub mod linux_pw;

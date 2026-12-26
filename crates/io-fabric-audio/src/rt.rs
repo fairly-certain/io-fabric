@@ -14,6 +14,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(feature = "tokio-io", test))]
 use std::time::Duration;
 
 /// Sentinel stored in `AudioRtShared::last_push_ms` when no packet has arrived or after revoke.
@@ -1071,6 +1072,7 @@ impl LockFreeMicOutput {
     }
 
     /// Asynchronously wait for the next mono S16LE capture frame, returning `None` if closed.
+    #[cfg(feature = "tokio-io")]
     pub async fn recv_frame(&mut self) -> Option<Vec<u8>> {
         let mut frame = Vec::with_capacity(self.frame_samples * 2);
         loop {

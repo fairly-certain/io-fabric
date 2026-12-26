@@ -73,37 +73,56 @@ pub fn compute_output_latency_ms(
     (total_frames as f64) * 1_000.0 / f64::from(sample_rate_hz)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::AudioError;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::mixer::tenths_db_to_linear;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::ring::RingStats;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::rt::{
     AdaptiveJitterConfig, LockFreeAudioControl, LockFreeAudioInput, LockFreeMicOutput, RtRingStats,
     lock_free_audio_pair, lock_free_mic_pair,
 };
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use std::time::Instant;
 
-/// Live macOS `CoreAudio` microphone capture streaming 48 kHz mono S16LE chunks.
+/// Query total `CoreAudio` HAL output hardware latency (device + stream + safety offset + I/O
+/// buffer size) in milliseconds for the named output device (or default output when empty).
+///
+/// Works without the `cpal-backend` or `tokio-io` features so downstream crates (such as
+/// `plugged-in-media`) can read exact macOS Bluetooth/DAC hardware output latency directly.
 #[cfg(target_os = "macos")]
+#[must_use]
+pub fn query_output_latency_ms(device_name: &str, fallback_sample_rate_hz: u32) -> Option<f64> {
+    hw_latency_ffi::query_output_latency_ms(device_name, fallback_sample_rate_hz)
+}
+
+/// Query the current macOS system default output device name and nominal sample rate (Hz)
+/// directly via `CoreAudio` HAL without requiring `cpal`.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn query_default_output_device() -> Option<(String, u32)> {
+    hw_latency_ffi::query_default_output_device()
+}
+
+/// Live macOS `CoreAudio` microphone capture streaming 48 kHz mono S16LE chunks.
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 pub struct MacAudioCapture {
     _stream: Stream,
     output: LockFreeMicOutput,
     device_name: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 impl std::fmt::Debug for MacAudioCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MacAudioCapture")
@@ -112,7 +131,7 @@ impl std::fmt::Debug for MacAudioCapture {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 impl MacAudioCapture {
     /// Open `CoreAudio` input capture on the device matching `device_filter` (or default input).
     pub fn start(
@@ -178,13 +197,19 @@ impl MacAudioCapture {
         &self.device_name
     }
 
+    /// Non-blocking pop of one 5 ms 48 kHz mono S16LE PCM packet into `out_bytes`.
+    pub fn try_pop_frame_s16le(&mut self, out_bytes: &mut Vec<u8>) -> bool {
+        self.output.try_pop_frame_s16le(out_bytes)
+    }
+
     /// Receive the next 5 ms 48 kHz mono S16LE PCM packet.
+    #[cfg(feature = "tokio-io")]
     pub async fn recv_frame(&mut self) -> Option<Vec<u8>> {
         self.output.recv_frame().await
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 struct ActivePlayback {
     _stream: Stream,
     input: LockFreeAudioInput,
@@ -203,7 +228,7 @@ struct ActivePlayback {
 /// changes (for example Bluetooth headset connect/disconnect or HFP <-> A2DP rate switches) so
 /// callers can reopen onto the live hardware device via [`Self::check_and_reopen_if_needed`]
 /// without tearing down the QUIC transport.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 pub struct MacAudioPlayback {
     inner: Mutex<ActivePlayback>,
     device_filter: Option<String>,
@@ -213,7 +238,7 @@ pub struct MacAudioPlayback {
     revoked: Arc<AtomicBool>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 impl std::fmt::Debug for MacAudioPlayback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (device_name, out_rate_hz, initial_hw_latency_ms, needs_reopen) =
@@ -237,7 +262,7 @@ impl std::fmt::Debug for MacAudioPlayback {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 fn open_active_playback(
     device_filter: Option<&str>,
     in_sample_rate_hz: u32,
@@ -315,7 +340,7 @@ fn open_active_playback(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 impl MacAudioPlayback {
     /// Open `CoreAudio` stereo playback driven directly by the hardware output clock.
     pub fn start(
@@ -532,7 +557,7 @@ impl MacAudioPlayback {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 fn build_output_stream_with_config(
     device: &Device,
     in_sample_rate_hz: u32,
@@ -598,13 +623,13 @@ fn build_output_stream_with_config(
     Ok((stream, audio_in, control))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 fn device_display_name(dev: &Device, fallback: &str) -> String {
     dev.description()
         .map_or_else(|_| fallback.to_owned(), |d| d.name().to_owned())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 fn select_input_device(host: &cpal::Host, filter: Option<&str>) -> Result<Device, AudioError> {
     if let Some(needle) = filter {
         let lower = needle.to_ascii_lowercase();
@@ -626,7 +651,7 @@ fn select_input_device(host: &cpal::Host, filter: Option<&str>) -> Result<Device
         .ok_or_else(|| AudioError::Backend("no default CoreAudio input device".into()))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 fn select_output_device(host: &cpal::Host, filter: Option<&str>) -> Result<Device, AudioError> {
     if let Some(needle) = filter {
         let lower = needle.to_ascii_lowercase();
@@ -855,6 +880,29 @@ mod hw_latency_ffi {
             kAudioObjectPropertyScopeGlobal,
         )
         .filter(|&id| id != kAudioObjectUnknown)
+    }
+
+    pub(super) fn query_default_output_device() -> Option<(String, u32)> {
+        let device_id = get_u32_property(
+            system_object(),
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+        )
+        .filter(|&id| id != kAudioObjectUnknown)?;
+        let name = get_cf_string_property(
+            device_id,
+            kAudioObjectPropertyName,
+            kAudioObjectPropertyScopeGlobal,
+        )?
+        .to_string();
+        let sample_rate_hz = get_f64_property(
+            device_id,
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+        )
+        .filter(|&r| r.is_finite() && r >= 8_000.0 && r <= f64::from(u32::MAX))
+        .map_or(0, |r| r.round() as u32);
+        Some((name, sample_rate_hz))
     }
 
     pub(super) fn query_output_latency_ms(

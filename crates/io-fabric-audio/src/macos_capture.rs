@@ -22,8 +22,7 @@
 
 /// Pure-Rust view over one `CoreAudio` `f32` capture callback buffer (interleaved or planar).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-pub(crate) enum StereoBufferView<'a> {
+pub enum StereoBufferView<'a> {
     /// Single buffer holding `channels` interleaved `f32` samples per frame.
     Interleaved { samples: &'a [f32], channels: usize },
     /// Two buffers (non-interleaved / planar) holding left and right channels separately.
@@ -38,8 +37,7 @@ pub(crate) enum StereoBufferView<'a> {
 
 impl<'a> StereoBufferView<'a> {
     /// Build a view from a single interleaved `f32` slice.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn interleaved(samples: &'a [f32], channels: usize) -> Self {
+    pub fn interleaved(samples: &'a [f32], channels: usize) -> Self {
         Self::Interleaved {
             samples,
             channels: channels.max(1),
@@ -47,8 +45,7 @@ impl<'a> StereoBufferView<'a> {
     }
 
     /// Build a view from two non-interleaved/planar channel slices.
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    pub(crate) fn planar(
+    pub fn planar(
         left: &'a [f32],
         left_channels: usize,
         right: &'a [f32],
@@ -68,7 +65,7 @@ impl<'a> StereoBufferView<'a> {
 
     /// Number of complete frames accessible in this view.
     #[inline]
-    pub(crate) fn frames(self) -> usize {
+    pub fn frames(self) -> usize {
         match self {
             Self::Interleaved { samples, channels } => samples.len() / channels,
             Self::Planar { frames, .. } => frames,
@@ -77,7 +74,7 @@ impl<'a> StereoBufferView<'a> {
 
     /// Return `(left, right)` for frame `idx` (caller guarantees `idx < self.frames()`).
     #[inline]
-    pub(crate) fn sample(self, idx: usize) -> (f32, f32) {
+    pub fn sample(self, idx: usize) -> (f32, f32) {
         match self {
             Self::Interleaved { samples, channels } => {
                 let base = idx * channels;
@@ -106,7 +103,7 @@ impl<'a> StereoBufferView<'a> {
 /// 44,100 Hz Bluetooth A2DP headset), `AudioDeviceIOProc` callbacks run at the aggregate device's
 /// nominal sample rate even when `kAudioTapPropertyFormat` still reports 48,000 Hz. Prefer the
 /// aggregate device's nominal sample rate first so the resampler never emits pitch-shifted audio.
-pub(crate) fn resolve_tap_source_sample_rate_hz(
+pub fn resolve_tap_source_sample_rate_hz(
     aggregate_rate_hz: Option<u32>,
     tap_asbd_rate_hz: f64,
     target_rate_hz: u32,
@@ -124,7 +121,7 @@ pub(crate) fn resolve_tap_source_sample_rate_hz(
 /// callbacks into fixed-size interleaved `S16LE` packets (for example 240 frames = 960 bytes at
 /// 48 kHz). Zero heap allocations on the audio callback hot path beyond emitted packets.
 #[derive(Debug)]
-pub(crate) struct StereoCaptureResampler {
+pub struct StereoCaptureResampler {
     ratio: f64,
     frame_samples: usize,
     /// 4-frame sliding stereo history `[f0, f1, f2, f3]`; interpolates between `f1` and `f2`.
@@ -138,7 +135,7 @@ pub(crate) struct StereoCaptureResampler {
 impl StereoCaptureResampler {
     /// Create a resampler converting `src_rate_hz` stereo `f32` input to `target_rate_hz`
     /// interleaved stereo `S16LE` frames of `frame_samples` frames each.
-    pub(crate) fn new(src_rate_hz: u32, target_rate_hz: u32, frame_samples: usize) -> Self {
+    pub fn new(src_rate_hz: u32, target_rate_hz: u32, frame_samples: usize) -> Self {
         let src = src_rate_hz.max(8_000);
         let dst = target_rate_hz.max(8_000);
         let frames = frame_samples.max(1);
@@ -156,11 +153,7 @@ impl StereoCaptureResampler {
     ///
     /// Preserves fractional sample phase and 4-frame cubic history across arbitrary callback
     /// boundaries so 44.1 kHz / 48 kHz / 96 kHz streams never click, drift, or lose dual-tone SNR.
-    pub(crate) fn push_view(
-        &mut self,
-        view: StereoBufferView<'_>,
-        mut on_frame: impl FnMut(Vec<u8>),
-    ) {
+    pub fn push_view(&mut self, view: StereoBufferView<'_>, mut on_frame: impl FnMut(Vec<u8>)) {
         let frames = view.frames();
         if frames == 0 {
             return;
@@ -245,9 +238,25 @@ fn f64_to_i16(sample: f64) -> i16 {
     (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16
 }
 
+/// Build the deduplicated list of process IDs to exclude from a global macOS `CoreAudio`
+/// Process Tap, always placing `own_pid` first (when non-zero) and ignoring `0`.
+#[must_use]
+pub fn collect_excluded_pids(own_pid: u32, extra_pids: &[u32]) -> Vec<u32> {
+    let mut pids = Vec::with_capacity(1 + extra_pids.len());
+    if own_pid != 0 {
+        pids.push(own_pid);
+    }
+    for &pid in extra_pids {
+        if pid != 0 && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
 /// Live macOS 14.2+ `CoreAudio` Process Tap system-audio capture streaming interleaved stereo
 /// `S16LE` frames (e.g. 5 ms at 48 kHz = 960 bytes per packet).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "tokio-io"))]
 pub struct MacOsSystemAudioCapture {
     _tap: ffi::TapResources,
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -255,7 +264,7 @@ pub struct MacOsSystemAudioCapture {
     source_sample_rate_hz: u32,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "tokio-io"))]
 impl std::fmt::Debug for MacOsSystemAudioCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MacOsSystemAudioCapture")
@@ -265,7 +274,7 @@ impl std::fmt::Debug for MacOsSystemAudioCapture {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "tokio-io"))]
 impl MacOsSystemAudioCapture {
     /// Start capturing macOS system audio via a private `CoreAudio` Process Tap and aggregate
     /// device.
@@ -281,8 +290,20 @@ impl MacOsSystemAudioCapture {
         target_rate_hz: u32,
         frame_samples: usize,
     ) -> Result<Self, crate::AudioError> {
+        Self::start_excluding_pids(target, target_rate_hz, frame_samples, &[])
+    }
+
+    /// Start capturing macOS system audio while excluding both the current process PID and any
+    /// caller-supplied `excluded_pids` (for example co-resident `Somewhere` / `plugged-in-agent`
+    /// playback PIDs) when `target` selects global system audio.
+    pub fn start_excluding_pids(
+        target: Option<&str>,
+        target_rate_hz: u32,
+        frame_samples: usize,
+        excluded_pids: &[u32],
+    ) -> Result<Self, crate::AudioError> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        let started = ffi::start_tap(target, target_rate_hz, frame_samples, tx)?;
+        let started = ffi::start_tap(target, target_rate_hz, frame_samples, excluded_pids, tx)?;
         Ok(Self {
             _tap: started.resources,
             rx,
@@ -312,10 +333,13 @@ impl MacOsSystemAudioCapture {
 /// Isolated `CoreAudio` Process Tap FFI bindings (macOS 14.2+).
 ///
 /// Every `unsafe` call in `io-fabric-audio` lives exclusively inside this submodule.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "tokio-io"))]
 #[allow(unsafe_code)]
 mod ffi {
-    use super::{StereoBufferView, StereoCaptureResampler, resolve_tap_source_sample_rate_hz};
+    use super::{
+        StereoBufferView, StereoCaptureResampler, collect_excluded_pids,
+        resolve_tap_source_sample_rate_hz,
+    };
     use crate::AudioError;
     use objc2::AnyThread;
     use objc2::rc::Retained;
@@ -468,10 +492,11 @@ mod ffi {
         target: Option<&str>,
         target_rate_hz: u32,
         frame_samples: usize,
+        excluded_pids: &[u32],
         tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<StartedTap, AudioError> {
         let mut resources = TapResources::default();
-        let (tap_desc, target_name) = build_tap_description(target)?;
+        let (tap_desc, target_name) = build_tap_description(target, excluded_pids)?;
 
         let mut tap_id: AudioObjectID = kAudioObjectUnknown;
         // SAFETY: `tap_desc` is a valid initialized `CATapDescription` reference and
@@ -566,6 +591,7 @@ mod ffi {
 
     fn build_tap_description(
         target: Option<&str>,
+        excluded_pids: &[u32],
     ) -> Result<(Retained<CATapDescription>, String), AudioError> {
         let normalized = target.map(str::trim).filter(|s| !s.is_empty());
         let is_global = normalized.is_none_or(|t| {
@@ -575,9 +601,32 @@ mod ffi {
         });
 
         let (desc, label) = if is_global {
-            let own_obj = translate_pid_to_process_object(std::process::id()).ok();
-            let excluded: Vec<Retained<NSNumber>> =
-                own_obj.into_iter().map(NSNumber::new_u32).collect();
+            let own_pid = std::process::id();
+            let pids = collect_excluded_pids(own_pid, excluded_pids);
+            let mut process_objects = Vec::with_capacity(pids.len());
+            let mut own_obj: Option<AudioObjectID> = None;
+            for pid in pids {
+                match translate_pid_to_process_object(pid) {
+                    Ok(obj_id) => {
+                        if pid == own_pid {
+                            own_obj = Some(obj_id);
+                        }
+                        if !process_objects.contains(&obj_id) {
+                            process_objects.push(obj_id);
+                        }
+                    }
+                    Err(_) if pid != own_pid => {
+                        eprintln!(
+                            "macOS CoreAudio Process Tap: excluded PID {pid} is not registered with CoreAudio yet; skipping"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+            let excluded: Vec<Retained<NSNumber>> = process_objects
+                .iter()
+                .map(|&id| NSNumber::new_u32(id))
+                .collect();
             let excluded_arr = NSArray::from_retained_slice(&excluded);
             // SAFETY: `CATapDescription::alloc()` returns a freshly allocated instance and
             // `excluded_arr` contains valid `NSNumber` wrapping `AudioObjectID` values.
@@ -587,10 +636,10 @@ mod ffi {
                     &excluded_arr,
                 )
             };
-            let label = if own_obj.is_some() {
-                "system-global (excluding self PID)".to_owned()
-            } else {
-                "system-global".to_owned()
+            let label = match process_objects.len() {
+                0 => "system-global".to_owned(),
+                1 if own_obj.is_some() => "system-global (excluding self PID)".to_owned(),
+                n => format!("system-global (excluding {n} process(es))"),
             };
             (desc, label)
         } else {
@@ -1040,7 +1089,10 @@ mod ffi {
 
 #[cfg(test)]
 mod tests {
-    use super::{StereoBufferView, StereoCaptureResampler, resolve_tap_source_sample_rate_hz};
+    use super::{
+        StereoBufferView, StereoCaptureResampler, collect_excluded_pids,
+        resolve_tap_source_sample_rate_hz,
+    };
     use std::f32::consts::TAU;
 
     fn decode_stereo_s16(packets: &[Vec<u8>]) -> Vec<(i16, i16)> {
@@ -1294,5 +1346,16 @@ mod tests {
             resolve_tap_source_sample_rate_hz(None, f64::NAN, 48_000),
             48_000
         );
+    }
+
+    #[test]
+    fn collect_excluded_pids_deduplicates_skips_zero_and_keeps_self_first() {
+        assert_eq!(collect_excluded_pids(42, &[]), vec![42]);
+        assert_eq!(
+            collect_excluded_pids(42, &[0, 99, 42, 100, 99, 0]),
+            vec![42, 99, 100]
+        );
+        assert_eq!(collect_excluded_pids(0, &[0, 7, 7, 8]), vec![7, 8]);
+        assert_eq!(collect_excluded_pids(0, &[]), Vec::<u32>::new());
     }
 }

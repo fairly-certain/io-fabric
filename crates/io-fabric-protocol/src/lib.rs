@@ -9,7 +9,7 @@ pub mod ipc;
 
 pub use ipc::{
     DaemonRequest, DaemonResponse, DaemonStatus, IPC_PROTOCOL_VERSION, MAX_IPC_LINE_BYTES,
-    PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
+    PeerAudioSuspension, PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
 };
 
 use serde::{Deserialize, Serialize};

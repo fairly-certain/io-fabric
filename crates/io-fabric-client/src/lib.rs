@@ -9,8 +9,8 @@
 use io_fabric_protocol::{
     AudioCodec, AudioFormat, CapabilityManifest, DaemonRequest, DaemonResponse, DaemonStatus,
     EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, EndpointSelector,
-    IPC_PROTOCOL_VERSION, LeaseId, MAX_IPC_LINE_BYTES, OsKind, PeerId, PeerLinkSnapshot,
-    PeerLinkSpec, PeerLinkState, RouteRule, RoutingPolicy, TrustedPeerRecord,
+    IPC_PROTOCOL_VERSION, LeaseId, MAX_IPC_LINE_BYTES, OsKind, PeerAudioSuspension, PeerId,
+    PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, RouteRule, RoutingPolicy, TrustedPeerRecord,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -150,6 +150,27 @@ pub trait FabricClient: Send + Sync {
     fn revoke_lease(&self, lease_id: LeaseId, reason: String) -> Result<String, ClientError> {
         expect_ack(self.call(&DaemonRequest::RevokeLease { lease_id, reason })?)
     }
+
+    /// Temporarily suspend system-audio capture and playback for `peer_id` under `holder` for
+    /// `ttl_ms` milliseconds (auto-resumes on TTL expiry or [`Self::resume_peer_audio`]).
+    fn suspend_peer_audio(
+        &self,
+        peer_id: PeerId,
+        holder: String,
+        ttl_ms: u64,
+    ) -> Result<String, ClientError> {
+        expect_ack(self.call(&DaemonRequest::SuspendPeerAudio {
+            peer_id,
+            holder,
+            ttl_ms,
+            hold_until_disconnect: false,
+        })?)
+    }
+
+    /// Release a previously acquired [`Self::suspend_peer_audio`] lease.
+    fn resume_peer_audio(&self, peer_id: PeerId, holder: String) -> Result<String, ClientError> {
+        expect_ack(self.call(&DaemonRequest::ResumePeerAudio { peer_id, holder })?)
+    }
 }
 
 fn expect_ack(resp: DaemonResponse) -> Result<String, ClientError> {
@@ -194,11 +215,47 @@ impl UnixFabricClient {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
-}
 
-#[cfg(unix)]
-impl FabricClient for UnixFabricClient {
-    fn call(&self, req: &DaemonRequest) -> Result<DaemonResponse, ClientError> {
+    /// Acquire a crash-safe [`DaemonRequest::SuspendPeerAudio`] lease tied to an open Unix socket.
+    ///
+    /// Dropping the returned [`PeerAudioSuspensionGuard`] (or process exit) closes the Unix
+    /// socket, causing the daemon to immediately resume `peer_id`'s audio without waiting for
+    /// `ttl_ms` to expire.
+    #[cfg(unix)]
+    pub fn hold_peer_audio_suspension(
+        &self,
+        peer_id: PeerId,
+        holder: String,
+        ttl_ms: u64,
+    ) -> Result<PeerAudioSuspensionGuard, ClientError> {
+        let mut stream = self.connect_verified_stream()?;
+        let req = DaemonRequest::SuspendPeerAudio {
+            peer_id,
+            holder,
+            ttl_ms,
+            hold_until_disconnect: true,
+        };
+        let mut payload = serde_json::to_vec(&req)?;
+        payload.push(b'\n');
+        stream.write_all(&payload)?;
+        stream.flush()?;
+
+        let mut line = Vec::new();
+        let mut reader = BufReader::new((&mut stream).take((MAX_IPC_LINE_BYTES + 1) as u64));
+        reader.read_until(b'\n', &mut line)?;
+        if line.len() > MAX_IPC_LINE_BYTES {
+            return Err(ClientError::ResponseTooLarge);
+        }
+        let resp: DaemonResponse = serde_json::from_slice(&line)?;
+        let message = expect_ack(resp)?;
+        Ok(PeerAudioSuspensionGuard {
+            _stream: stream,
+            message,
+        })
+    }
+
+    #[cfg(unix)]
+    fn connect_verified_stream(&self) -> Result<UnixStream, ClientError> {
         use std::os::unix::fs::FileTypeExt;
 
         let meta = std::fs::symlink_metadata(&self.socket_path).map_err(|source| {
@@ -211,13 +268,38 @@ impl FabricClient for UnixFabricClient {
             return Err(ClientError::UnsafeSocketPath(self.socket_path.clone()));
         }
 
-        let mut stream =
+        let stream =
             UnixStream::connect(&self.socket_path).map_err(|source| ClientError::Connect {
                 path: self.socket_path.clone(),
                 source,
             })?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
+        Ok(stream)
+    }
+}
+
+/// RAII guard keeping a `SuspendPeerAudio` Unix socket open until dropped.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct PeerAudioSuspensionGuard {
+    _stream: UnixStream,
+    message: String,
+}
+
+#[cfg(unix)]
+impl PeerAudioSuspensionGuard {
+    /// Daemon acknowledgement message received when acquiring the suspension lease.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+#[cfg(unix)]
+impl FabricClient for UnixFabricClient {
+    fn call(&self, req: &DaemonRequest) -> Result<DaemonResponse, ClientError> {
+        let mut stream = self.connect_verified_stream()?;
 
         let mut payload = serde_json::to_vec(req)?;
         payload.push(b'\n');
@@ -395,6 +477,7 @@ impl FakeFabricClient {
             pinned_rules: BTreeMap::new(),
             active_call_clients: Vec::new(),
             active_leases: vec![],
+            suspended_audio: Vec::new(),
         })
     }
 }
@@ -518,6 +601,48 @@ impl FabricClient for FakeFabricClient {
                 st.active_leases.retain(|l| l.id != *lease_id);
                 Ok(DaemonResponse::Ack {
                     message: format!("revoked {lease_id}"),
+                })
+            }
+            DaemonRequest::SuspendPeerAudio {
+                peer_id,
+                holder,
+                ttl_ms,
+                ..
+            } => {
+                let clean_holder = holder.trim();
+                if clean_holder.is_empty() || clean_holder.len() > 128 {
+                    return Ok(DaemonResponse::Error {
+                        code: "INVALID_ARGUMENT".to_owned(),
+                        message: "suspension holder must be 1..=128 bytes after trimming"
+                            .to_owned(),
+                    });
+                }
+                if *ttl_ms == 0 {
+                    return Ok(DaemonResponse::Error {
+                        code: "INVALID_ARGUMENT".to_owned(),
+                        message: "suspension ttl_ms must be greater than 0".to_owned(),
+                    });
+                }
+                let clamped_ms = (*ttl_ms).clamp(100, 300_000);
+                st.suspended_audio
+                    .retain(|s| !(&s.peer_id == peer_id && s.holder == clean_holder));
+                st.suspended_audio.push(PeerAudioSuspension {
+                    peer_id: peer_id.clone(),
+                    holder: clean_holder.to_owned(),
+                    remaining_ms: clamped_ms,
+                });
+                Ok(DaemonResponse::Ack {
+                    message: format!(
+                        "suspended audio for {peer_id} ({clean_holder}, {clamped_ms}ms)"
+                    ),
+                })
+            }
+            DaemonRequest::ResumePeerAudio { peer_id, holder } => {
+                let clean_holder = holder.trim();
+                st.suspended_audio
+                    .retain(|s| !(&s.peer_id == peer_id && s.holder == clean_holder));
+                Ok(DaemonResponse::Ack {
+                    message: format!("resumed audio for {peer_id} ({clean_holder})"),
                 })
             }
             DaemonRequest::Shutdown => Ok(DaemonResponse::Ack {
