@@ -6,10 +6,13 @@
 - **Zero UI and zero video coupling:** Never add `wgpu`, UI frameworks, or screen-capture dependencies to core crates. Screen streaming is an external consumer endpoint, never the owner of audio, mic, or camera leases.
 - **Lease safety:** Leases must be TTL-bounded and strictly attenuating (`parent.can_attenuate_to(child)`). Never allow ambient authority or widening re-delegation.
 - **Call protection:** `RoutingPolicy::FollowFocusUnlessBusy` must never hijack an endpoint marked busy (for example an active call microphone) when cursor focus moves.
+- **Bounded subprocesses:** Use the bounded subprocess helpers in `io-fabric-actuators` (`discover.rs::run_cmd_bounded` / `call_activity.rs::run_cmd_bounded_async`, which enforce a wall-clock timeout, cap stdout bytes, kill/reap the direct child on timeout, and detach rather than block-join timed-out pipe readers). Never use raw `Command::new`, unbounded `.output()`, or unconditional blocking stdout joins after child kill.
+- **Call-probe fail-safe:** Timeout, command failure, or oversized output from a call-activity probe must preserve the last confirmed busy state and schedule a retry, never synthesise an idle/default snapshot.
 - **Exact-pinned dependencies:** Pin every external crate in root `Cargo.toml` with a reason comment.
-- **Mandatory gate before committing:** Run `RUSTUP_TOOLCHAIN=ohm make check` locally (or stock `make check` in CI):
+- **Mandatory gate before committing:** Run `RUSTUP_TOOLCHAIN=ohm make check` locally (or stock `make check` in CI), governed by root `clippy.toml` (`disallowed-methods`, `allow-unwrap-in-tests`) and `sgconfig.yml`:
   - `cargo fmt --all -- --check` (`make fmt` is check-only; `make fmt-fix` rewrites formatting)
-  - `cargo clippy --locked --all-targets -- -D warnings`
+  - `cargo clippy --locked --all-targets -- -D warnings` (plus on Linux CI: `cargo clippy --locked -p io-fabric-audio -p io-fabric-cli --features pipewire-native --all-targets -- -D warnings`)
+  - `make ast-grep` (`bash scripts/ast-grep.sh`, verifying `ast-grep >= 0.51.1`, rule fixtures, and `--error=unused-suppression`)
   - `cargo nextest run --locked --no-tests=fail`
   - `cargo test --locked --doc`
 - **Local Rust builds (Ohm):** Use `RUSTUP_TOOLCHAIN=ohm make check` with no `RUSTC_WRAPPER`. Keep stock `cargo` (`1.100.0`) for `make release` and CI.

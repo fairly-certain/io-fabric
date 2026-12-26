@@ -1915,29 +1915,44 @@ mod tests {
             let c = client.clone();
             let a = peer_a.clone();
             let b = peer_b.clone();
-            let mic = mic_id.clone();
             let addr_a = peer_a_addr.to_string();
             move || {
                 c.connect_peer(passive_peer_spec(a.clone(), addr_a, 0))
                     .unwrap();
                 c.connect_peer(passive_peer_spec(b.clone(), dead_loopback_addr(), -60))
                     .unwrap();
+            }
+        })
+        .await
+        .unwrap();
 
-                // Wait for the loopback QUIC Hello handshake to register peer-a's manifest.
-                let mut connected = false;
-                for _ in 0..80 {
-                    let st = c.status().unwrap();
-                    if let Some(p) = st.peers.iter().find(|p| p.peer_id == a)
-                        && p.state == PeerLinkState::Connected
-                        && p.remote_manifest.is_some()
-                    {
-                        connected = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                assert!(connected, "peer-a did not connect and deliver manifest");
+        // Wait for the loopback QUIC Hello handshake to register peer-a's manifest.
+        let mut connected = false;
+        for _ in 0..80 {
+            let c = client.clone();
+            let a = peer_a.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                let st = c.status().unwrap();
+                st.peers.iter().find(|p| p.peer_id == a).is_some_and(|p| {
+                    p.state == PeerLinkState::Connected && p.remote_manifest.is_some()
+                })
+            })
+            .await
+            .unwrap();
+            if ready {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(connected, "peer-a did not connect and deliver manifest");
 
+        tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = peer_a.clone();
+            let b = peer_b.clone();
+            let mic = mic_id.clone();
+            move || {
                 c.set_rule(RouteRule {
                     rule_id: "call-mic".to_owned(),
                     selector: EndpointSelector::exact(a.clone(), mic.clone()),
@@ -2042,20 +2057,36 @@ mod tests {
             move || {
                 c.connect_peer(passive_peer_spec(a.clone(), addr_a, 0))
                     .unwrap();
+            }
+        })
+        .await
+        .unwrap();
 
-                let mut connected = false;
-                for _ in 0..80 {
-                    let st = c.status().unwrap();
-                    if let Some(p) = st.peers.iter().find(|p| p.peer_id == a)
-                        && p.state == PeerLinkState::Connected
-                    {
-                        connected = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                assert!(connected, "peer-a did not reach Connected");
+        let mut connected = false;
+        for _ in 0..80 {
+            let c = client.clone();
+            let a = peer_a.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                let st = c.status().unwrap();
+                st.peers
+                    .iter()
+                    .find(|p| p.peer_id == a)
+                    .is_some_and(|p| p.state == PeerLinkState::Connected)
+            })
+            .await
+            .unwrap();
+            if ready {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(connected, "peer-a did not reach Connected");
 
+        tokio::task::spawn_blocking({
+            let c = client.clone();
+            let a = peer_a.clone();
+            move || {
                 // Override gain explicitly via SetTrackGain (io-fabric duck).
                 c.set_track_gain(a.clone(), -95).unwrap();
 

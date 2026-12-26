@@ -6,7 +6,7 @@ CARGO_FLAGS ?= --locked
 DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, and release builds stay untouched.
-OHM_DEV_GOALS := check fmt fmt-check fmt-fix lint test discover sim
+OHM_DEV_GOALS := check fmt fmt-check fmt-fix lint ast-grep test discover sim
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -18,9 +18,9 @@ endif
 endif
 endif
 
-.PHONY: check fmt fmt-check fmt-fix lint test discover sim release install
+.PHONY: check fmt fmt-check fmt-fix lint ast-grep test discover sim release install
 
-check: fmt-check lint test
+check: fmt-check lint ast-grep test
 
 fmt:
 	$(CARGO) fmt --all -- --check
@@ -32,6 +32,9 @@ fmt-fix:
 
 lint:
 	$(CARGO) clippy $(CARGO_FLAGS) --all-targets -- -D warnings
+
+ast-grep:
+	bash scripts/ast-grep.sh
 
 test:
 	$(CARGO) nextest run $(CARGO_FLAGS) --no-tests=fail

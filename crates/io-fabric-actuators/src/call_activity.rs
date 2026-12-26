@@ -437,6 +437,10 @@ const LINUX_PACTL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const LINUX_MAX_PACTL_OUTPUT_BYTES: u64 = 1024 * 1024;
 
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(subprocess): bounded async timeout and stdout byte-cap subprocess helper"
+)]
 async fn run_cmd_bounded_async(
     program: &str,
     args: &[&str],

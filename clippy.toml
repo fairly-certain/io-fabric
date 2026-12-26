@@ -1,0 +1,11 @@
+# Workspace clippy configuration. Tests may unwrap since a panic is the failure report.
+#
+# This is the only clippy.toml: a member's own file would replace this one, not merge with it.
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use the bounded subprocess helper in io-fabric-actuators" },
+    { path = "tokio::process::Command::new", reason = "use the bounded subprocess helper in io-fabric-actuators", allow-invalid = true },
+    { path = "std::thread::spawn", reason = "use a named thread via std::thread::Builder or bounded tokio runtime" },
+    { path = "std::thread::sleep", reason = "use async sleep or condvar wait_timeout so shutdown wakes immediately" },
+]

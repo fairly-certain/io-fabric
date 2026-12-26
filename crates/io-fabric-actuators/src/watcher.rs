@@ -224,6 +224,10 @@ mod linux {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(watcher): long-lived pactl subscribe child with kill_on_drop and bounded line reader"
+    )]
     fn spawn_pactl_subscribe() -> std::io::Result<(Child, ChildStdout)> {
         let mut child = Command::new("pactl")
             .arg("subscribe")

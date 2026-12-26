@@ -582,6 +582,10 @@ pub(crate) fn run_cmd_bounded(
     max_bytes: u64,
 ) -> Option<String> {
     let deadline = Instant::now() + timeout;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(subprocess): bounded timeout and stdout byte-cap subprocess helper"
+    )]
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -598,6 +602,10 @@ pub(crate) fn run_cmd_bounded(
 
     let read_limit = max_bytes.saturating_add(1);
     let (tx, rx) = mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(subprocess): stdout reader thread detached on timeout to avoid blocking past deadline"
+    )]
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
         let res = stdout.take(read_limit).read_to_end(&mut buf).map(|_| buf);
@@ -634,6 +642,10 @@ pub(crate) fn run_cmd_bounded(
                 let sleep_for = deadline
                     .saturating_duration_since(Instant::now())
                     .min(CMD_WAIT_POLL_INTERVAL);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "home(subprocess): bounded poll interval waiting for child exit before deadline"
+                )]
                 thread::sleep(sleep_for);
             }
             Err(_) => {

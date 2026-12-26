@@ -1,0 +1,5 @@
+# Structural lint rules enforced by `make ast-grep` and CI (`scripts/ast-grep.sh`).
+ruleDirs:
+  - lint/ast-grep
+testConfigs:
+  - testDir: lint/ast-grep-tests

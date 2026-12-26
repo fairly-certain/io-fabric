@@ -1,0 +1,76 @@
+id: no-idle-fallback-on-call-probe-error
+valid:
+  - |
+    async fn poll_call(state: &Mutex<State>) -> Option<Instant> {
+        let Some(snapshot) = probe_local_call_activity_async(false).await else {
+            return Some(Instant::now() + RETRY);
+        };
+        state.lock().await.apply(&snapshot);
+        None
+    }
+  - |
+    fn fallback_manifest(cached: Option<CapabilityManifest>) -> CapabilityManifest {
+        cached.unwrap_or_else(|| CapabilityManifest::empty())
+    }
+  - |
+    fn fallback_name(name: Option<String>) -> String {
+        name.unwrap_or_else(|| String::default())
+    }
+  - |
+    fn fallback_format(name: Option<String>) -> String {
+        name.unwrap_or_else(|| format!("unknown"))
+    }
+  - |
+    fn fallback_ok_str(res: Result<String, ()>) -> String {
+        res.unwrap_or_else(|_| "ok".to_owned())
+    }
+  - |
+    fn fallback_unrelated_result_default(res: Result<String, String>) -> String {
+        res.unwrap_or_else(|err| {
+            eprintln!("{err}");
+            String::default()
+        })
+    }
+invalid:
+  - |
+    fn bad_idle(res: Result<CallActivitySnapshot, ()>) -> CallActivitySnapshot {
+        res.unwrap_or_else(|_| CallActivitySnapshot::idle())
+    }
+  - |
+    fn bad_default_err(res: Result<CallActivitySnapshot, String>) -> CallActivitySnapshot {
+        res.unwrap_or_else(|_err| CallActivitySnapshot::default())
+    }
+  - |
+    fn bad_fn_ptr_default(opt: Option<CallActivitySnapshot>) -> CallActivitySnapshot {
+        opt.unwrap_or_else(CallActivitySnapshot::default)
+    }
+  - |
+    async fn bad_probe_unwrap_or_default(ignore_self: &[String]) -> CallActivitySnapshot {
+        probe_local_call_activity_async(ignore_self).await.unwrap_or_default()
+    }
+  - |
+    fn bad_sync_probe_unwrap_or_default(ignore_self: &[String]) -> CallActivitySnapshot {
+        probe_local_call_activity(ignore_self).unwrap_or_default()
+    }
+  - |
+    fn bad_self_default(res: Result<Self, ()>) -> Self {
+        res.unwrap_or_else(|_| Self::default())
+    }
+  - |
+    fn bad_block_body(res: Result<CallActivitySnapshot, ()>) -> CallActivitySnapshot {
+        res.unwrap_or_else(|_| {
+            CallActivitySnapshot::idle()
+        })
+    }
+  - |
+    fn bad_option_idle(opt: Option<CallActivitySnapshot>) -> CallActivitySnapshot {
+        opt.unwrap_or_else(|| CallActivitySnapshot::idle())
+    }
+  - |
+    fn bad_option_default(opt: Option<CallActivitySnapshot>) -> CallActivitySnapshot {
+        opt.unwrap_or_else(|| CallActivitySnapshot::default())
+    }
+  - |
+    fn bad_unwrap_or(opt: Option<CallActivitySnapshot>) -> CallActivitySnapshot {
+        opt.unwrap_or(CallActivitySnapshot::idle())
+    }

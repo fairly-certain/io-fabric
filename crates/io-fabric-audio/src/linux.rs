@@ -122,6 +122,10 @@ impl Drop for ManagedChild {
         loop {
             match child.try_wait() {
                 Ok(None) if Instant::now() < deadline => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "home(audio): bounded 20ms reap poll in ManagedChild::drop"
+                    )]
                     std::thread::sleep(DROP_REAP_POLL);
                 }
                 Ok(_) | Err(_) => break,
@@ -268,6 +272,10 @@ struct CliVirtualMic {
 }
 
 impl CliVirtualMic {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(audio): long-lived PipeWire CLI stream child wrapped in ManagedChild"
+    )]
     async fn spawn(
         node_name: &str,
         description: &str,
@@ -456,6 +464,10 @@ struct CliVirtualSink {
 }
 
 impl CliVirtualSink {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(audio): long-lived PipeWire CLI stream child wrapped in ManagedChild"
+    )]
     async fn spawn(
         node_name: &str,
         description: &str,
@@ -740,6 +752,10 @@ struct CliAudioCapture {
 }
 
 impl CliAudioCapture {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(audio): long-lived PipeWire CLI stream child wrapped in ManagedChild"
+    )]
     fn spawn(
         target: Option<&str>,
         capture_sink_monitor: bool,
@@ -868,6 +884,10 @@ struct CliAudioPlayback {
 }
 
 impl CliAudioPlayback {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(audio): long-lived PipeWire CLI stream child wrapped in ManagedChild"
+    )]
     fn spawn(target: Option<&str>, sample_rate_hz: u32, channels: u8) -> Result<Self, AudioError> {
         let mut child = ManagedChild::new(
             Command::new("pw-play")
@@ -1251,6 +1271,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns sleep child to verify ManagedChild reaping"
+    )]
     async fn managed_child_drop_kills_and_reaps_process() {
         let child = Command::new("sleep")
             .arg("60")
@@ -1277,6 +1301,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: spawns sleep child to verify ManagedChild reaping"
+    )]
     async fn managed_child_kill_and_wait_reaps_process() {
         let child = Command::new("sleep")
             .arg("60")

@@ -1576,6 +1576,10 @@ mod tests {
         vmic.close().await;
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: queries PipeWire CLI tools during live smoke test"
+    )]
     fn run_cli_stdout(program: &str, args: &[&str]) -> String {
         let output = std::process::Command::new(program)
             .args(args)
@@ -1641,6 +1645,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: queries pactl during live PipeWire smoke test"
+    )]
     async fn live_pipewire_virtual_sink_latency_and_audio_smoke_test() {
         if !pipewire_daemon_available() {
             return;

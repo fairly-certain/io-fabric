@@ -1,0 +1,35 @@
+id: no-unbounded-command-output
+language: rust
+severity: error
+message: >-
+  Avoid unbounded `.output()` on `Command` in `io-fabric-actuators`. Use the bounded
+  subprocess helper (`run_cmd_bounded` / `run_cmd_bounded_async`) with explicit timeout and byte cap.
+files:
+  - crates/io-fabric-actuators/src/**/*.rs
+rule:
+  kind: call_expression
+  pattern: $RECEIVER.output()
+  has:
+    field: function
+    kind: field_expression
+    has:
+      field: field
+      regex: ^output$
+  not:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: '^#\[\s*cfg\(\s*test\s*\)\s*\]$'
+        - kind: function_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: '^#\[\s*(?:tokio::)?test(?:\(.*\))?\s*\]$'

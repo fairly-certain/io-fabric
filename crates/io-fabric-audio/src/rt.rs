@@ -1157,27 +1157,34 @@ mod tests {
         let prefill_flag = Arc::clone(&prefill_done);
         let origin = std::time::Instant::now();
 
-        let producer = thread::spawn(move || {
-            let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.4);
-            // Pre-fill 40 ms (8 packets) before consumer begins pulling.
-            for seq in 0u32..8 {
-                let pcm = tone.next_s16le_bytes(240);
-                input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
-            }
-            prefill_flag.store(true, Ordering::Release);
-
-            // Stream 120 x 5 ms packets paced to a shared wall-clock schedule.
-            for step in 0u32..120 {
-                let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
-                if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
-                    thread::sleep(wait);
+        let producer = thread::Builder::new()
+            .name("rt-test-producer".to_owned())
+            .spawn(move || {
+                let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.4);
+                // Pre-fill 40 ms (8 packets) before consumer begins pulling.
+                for seq in 0u32..8 {
+                    let pcm = tone.next_s16le_bytes(240);
+                    input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
                 }
-                let seq = 8 + step;
-                let pcm = tone.next_s16le_bytes(240);
-                input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
-            }
-            input
-        });
+                prefill_flag.store(true, Ordering::Release);
+
+                // Stream 120 x 5 ms packets paced to a shared wall-clock schedule.
+                for step in 0u32..120 {
+                    let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
+                    if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "test: wall-clock pacing for SPSC multithreaded audio test"
+                        )]
+                        thread::sleep(wait);
+                    }
+                    let seq = 8 + step;
+                    let pcm = tone.next_s16le_bytes(240);
+                    input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
+                }
+                input
+            })
+            .expect("spawn rt-test-producer thread");
 
         while !prefill_done.load(Ordering::Acquire) {
             thread::yield_now();
@@ -1191,6 +1198,10 @@ mod tests {
         for step in 0u32..110 {
             let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
             if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test: wall-clock pacing for SPSC multithreaded audio test"
+                )]
                 thread::sleep(wait);
             }
             let out_frames = if step % 2 == 0 { 220 } else { 221 };

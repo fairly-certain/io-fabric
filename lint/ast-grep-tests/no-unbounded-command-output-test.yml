@@ -1,0 +1,31 @@
+id: no-unbounded-command-output
+valid:
+  - |
+    fn bounded_probe() -> Option<String> {
+        run_cmd_bounded("pactl", &["list", "source-outputs"], Duration::from_secs(2), 1024)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper() {
+            let _ = std::process::Command::new("pactl").args(["list"]).output();
+        }
+    }
+  - |
+    #[test]
+    fn unit_test_can_run_fixture() {
+        let _ = Command::new("true").output();
+    }
+invalid:
+  - |
+    fn bad_direct() {
+        let _ = Command::new("pactl").arg("list").output();
+    }
+  - |
+    fn bad_qualified() {
+        let _ = std::process::Command::new("pactl").args(["list", "sinks"]).output();
+    }
+  - |
+    fn bad_var(mut cmd: Command) {
+        let _ = cmd.output();
+    }

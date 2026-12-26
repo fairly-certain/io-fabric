@@ -1,0 +1,51 @@
+id: no-idle-fallback-on-call-probe-error
+language: rust
+severity: error
+message: >-
+  Never turn a failed or timed-out call-activity probe into an idle/default snapshot.
+  Preserve the last confirmed busy state and schedule a retry instead.
+files:
+  - crates/io-fabric-actuators/src/call_activity.rs
+  - crates/io-fabric-cli/src/daemon.rs
+rule:
+  any:
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            kind: field_expression
+            has:
+              field: field
+              regex: ^unwrap_or_else$
+        - has:
+            field: arguments
+            has:
+              kind: closure_expression
+              has:
+                field: body
+                stopBy: end
+                any:
+                  - pattern: CallActivitySnapshot::idle()
+                  - pattern: CallActivitySnapshot::default()
+                  - pattern: Self::idle()
+                  - pattern: Self::default()
+    - pattern: $EXPR.unwrap_or_else(CallActivitySnapshot::idle)
+    - pattern: $EXPR.unwrap_or_else(CallActivitySnapshot::default)
+    - pattern: $EXPR.unwrap_or_else(Self::idle)
+    - pattern: $EXPR.unwrap_or_else(Self::default)
+    - pattern: $EXPR.unwrap_or(CallActivitySnapshot::idle())
+    - pattern: $EXPR.unwrap_or(CallActivitySnapshot::default())
+    - pattern: $EXPR.unwrap_or(Self::idle())
+    - pattern: $EXPR.unwrap_or(Self::default())
+    - all:
+        - kind: call_expression
+        - has:
+            field: function
+            kind: field_expression
+            all:
+              - has:
+                  field: field
+                  regex: ^unwrap_or_default$
+              - has:
+                  field: value
+                  regex: probe_local_call_activity

@@ -36,6 +36,14 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy --locked -p io-fabric-audio -p io-fabric-cli --features pipewire-native --all-targets -- -D warnings
 
+      - name: Install ast-grep on Linux
+        if: runner.os == 'Linux'
+        run: npm install -g @ast-grep/cli@0.51.1
+
+      - name: Structural lint (ast-grep)
+        if: runner.os == 'Linux'
+        run: bash scripts/ast-grep.sh
+
       - name: Test
         run: cargo test --locked --all-targets
 
