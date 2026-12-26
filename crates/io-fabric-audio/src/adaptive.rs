@@ -83,11 +83,13 @@ pub struct LinkTelemetrySample {
 pub struct AdaptiveLinkConfig {
     /// Minimum loss percentage triggering [`LinkProfile::WifiFec`] (default `0.3`).
     pub wifi_loss_threshold_pct: f32,
-    /// Minimum jitter in ms triggering [`LinkProfile::WifiFec`] (default `6.0`).
+    /// Minimum sustained jitter EMA in ms triggering [`LinkProfile::WifiFec`] even at 0% loss
+    /// (default `35.0`, allowing loss-free local Wi-Fi+BT coex jitter to stay on lossless PCM16
+    /// while the adaptive peak-jitter buffer absorbs short coex stalls).
     pub wifi_jitter_threshold_ms: f32,
     /// Minimum loss percentage triggering [`LinkProfile::RobustWan`] (default `3.0`).
     pub wan_loss_threshold_pct: f32,
-    /// Minimum jitter in ms triggering [`LinkProfile::RobustWan`] (default `15.0`).
+    /// Minimum sustained jitter EMA in ms triggering [`LinkProfile::RobustWan`] (default `60.0`).
     pub wan_jitter_threshold_ms: f32,
     /// Hold duration in ms before upgrading to a more protective profile (default `200`).
     pub upgrade_hold_ms: u64,
@@ -99,9 +101,9 @@ impl Default for AdaptiveLinkConfig {
     fn default() -> Self {
         Self {
             wifi_loss_threshold_pct: 0.3,
-            wifi_jitter_threshold_ms: 6.0,
+            wifi_jitter_threshold_ms: 35.0,
             wan_loss_threshold_pct: 3.0,
-            wan_jitter_threshold_ms: 15.0,
+            wan_jitter_threshold_ms: 60.0,
             upgrade_hold_ms: 200,
             downgrade_hold_ms: 5_000,
         }
@@ -315,15 +317,17 @@ mod tests {
         let ctrl = AdaptiveLinkController::new(AdaptiveLinkConfig::default());
 
         assert_eq!(ctrl.classify(sample(0, 0.0, 0.0)), LinkProfile::LanPcm);
-        assert_eq!(ctrl.classify(sample(0, 0.29, 5.99)), LinkProfile::LanPcm);
+        assert_eq!(ctrl.classify(sample(0, 0.29, 34.99)), LinkProfile::LanPcm);
+        // Local Wi-Fi+BT coex jitter with zero packet loss stays on lossless PCM16.
+        assert_eq!(ctrl.classify(sample(0, 0.0, 20.0)), LinkProfile::LanPcm);
 
         assert_eq!(ctrl.classify(sample(0, 0.3, 0.0)), LinkProfile::WifiFec);
-        assert_eq!(ctrl.classify(sample(0, 0.0, 6.0)), LinkProfile::WifiFec);
-        assert_eq!(ctrl.classify(sample(0, 2.99, 14.99)), LinkProfile::WifiFec);
+        assert_eq!(ctrl.classify(sample(0, 0.0, 35.0)), LinkProfile::WifiFec);
+        assert_eq!(ctrl.classify(sample(0, 2.99, 59.99)), LinkProfile::WifiFec);
 
         assert_eq!(ctrl.classify(sample(0, 3.0, 0.0)), LinkProfile::RobustWan);
-        assert_eq!(ctrl.classify(sample(0, 0.0, 15.0)), LinkProfile::RobustWan);
-        assert_eq!(ctrl.classify(sample(0, 12.0, 40.0)), LinkProfile::RobustWan);
+        assert_eq!(ctrl.classify(sample(0, 0.0, 60.0)), LinkProfile::RobustWan);
+        assert_eq!(ctrl.classify(sample(0, 12.0, 80.0)), LinkProfile::RobustWan);
     }
 
     #[test]

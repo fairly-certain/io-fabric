@@ -520,19 +520,23 @@ impl LockFreeAudioOutput {
 
         let callback_in_frames = (out_frames as f64 * self.base_step).ceil() as usize + 4;
         let dtx_preroll_frames = (10.0 * self.in_frames_per_ms).round().max(4.0) as usize;
+        let min_target_frames = (min_ms * self.in_frames_per_ms).round().max(4.0) as usize;
         let pkt_in_frames = (self.config.expected_packet_interval_ms.max(0.0)
             * self.in_frames_per_ms)
             .ceil() as usize;
-        let prime_threshold = target_frames
+        // Prime wakes at `min_target_frames` (~15 ms) rather than the full peak-jitter target
+        // (~55 ms) so exiting DTX silence starts speaking immediately while the PI controller
+        // smoothly rebuilds coex headroom behind the stream.
+        let wake_prime_threshold = min_target_frames
             .max(dtx_preroll_frames)
             .max(callback_in_frames.saturating_add(pkt_in_frames));
 
-        // Re-prime smoothly when exiting DTX silence if fewer than `prime_threshold` frames are
-        // queued so a single wake packet never triggers an immediate underrun.
+        // Re-prime smoothly when exiting DTX silence if fewer than `wake_prime_threshold` frames
+        // are queued so a single wake packet never triggers an immediate underrun.
         let wake_epoch = self.shared.dtx_wake_epoch.load(Ordering::Acquire);
         if wake_epoch != self.seen_dtx_wake_epoch {
             self.seen_dtx_wake_epoch = wake_epoch;
-            if avail_frames < prime_threshold {
+            if avail_frames < wake_prime_threshold {
                 self.reset_playback_state();
                 self.shared
                     .queued_frames
@@ -544,7 +548,7 @@ impl LockFreeAudioOutput {
         }
 
         if !self.primed {
-            if avail_frames < prime_threshold {
+            if avail_frames < wake_prime_threshold {
                 self.pi_integral = 0.0;
                 self.shared.rate_ppm_offset.store(0, Ordering::Relaxed);
                 self.fade_to_silence_f32(out);
@@ -1690,6 +1694,51 @@ mod tests {
         assert!(
             tail_peak > 0.45,
             "expected gain to reach unity within 10 ms (tail_peak={tail_peak})"
+        );
+    }
+
+    #[test]
+    fn dtx_wake_under_elevated_peak_jitter_unmutes_within_min_target_ms() {
+        let (mut input, mut output) =
+            lock_free_audio_pair(48_000, 48_000, 2, AdaptiveJitterConfig::default());
+        let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.5);
+        let mut out = vec![0.0f32; 240 * 2];
+
+        // Trigger elevated peak jitter (40 ms spike) so steady-state target grows to ~55 ms.
+        let mut t_us = 0u64;
+        for seq in 0u32..20 {
+            let pcm = tone.next_s16le_bytes(240);
+            t_us += if seq == 10 { 45_000 } else { 5_000 };
+            input.push_sequenced_s16le_bytes_us(seq, &pcm, t_us);
+            output.pull_f32_scaled(&mut out, 1.0, t_us / 1_000);
+        }
+        assert!(
+            output.stats().base.target_frames >= 1_800,
+            "expected elevated peak-jitter target, got {}",
+            output.stats().base.target_frames
+        );
+
+        // Enter DTX silence and drain ring.
+        input.push_dtx_keepalive(20, t_us / 1_000 + 5);
+        for step in 1..=20 {
+            output.pull_f32_scaled(&mut out, 1.0, t_us / 1_000 + 5 + step * 5);
+        }
+
+        // Send only 3 wake packets (15 ms = min_target_ms) and verify audio unmutes immediately
+        // instead of blocking for the full 55 ms peak-jitter target.
+        let wake_ms = t_us / 1_000 + 110;
+        let mut wake_energy = 0.0f32;
+        for i in 0u32..3 {
+            let pcm = tone.next_s16le_bytes(240);
+            input.push_sequenced_s16le_bytes(21 + i, &pcm, wake_ms + u64::from(i) * 5);
+        }
+        output.pull_f32_scaled(&mut out, 1.0, wake_ms + 15);
+        for &s in &out {
+            wake_energy = wake_energy.max(s.abs());
+        }
+        assert!(
+            wake_energy > 0.1,
+            "expected immediate DTX wake within 15 ms (min_target_ms), got peak={wake_energy}"
         );
     }
 }
