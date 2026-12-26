@@ -27,7 +27,7 @@ debug = false
 # Every external dependency is exact-pinned with a reason comment, matching Fairly Certain's floor.
 [workspace.dependencies]
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] } # post-quantum ML-DSA-65 key generation & TLS crypto
-bytes = "=1.12.2" # zero-copy datagram buffers for QUIC audio frames
+bytes = "=1.12.1" # zero-copy datagram buffers for QUIC audio frames (aligned with somewhere mobile FFI)
 clap = { version = "=4.6.7", features = ["derive", "env"] } # io-fabric-cli: CLI argument parser
 cpal = "=0.18.2" # macOS native CoreAudio capture & playback (target-gated to macOS)
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] } # macOS CoreAudio Process Tap Objective-C runtime (already in lockfile via cpal)
