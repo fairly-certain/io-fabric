@@ -410,81 +410,93 @@ pub fn probe_local_call_activity(ignore_self_capture: bool) -> CallActivitySnaps
     }
 }
 
+/// Probe the local OS for active microphone capture clients asynchronously on Linux.
+///
+/// Uses `tokio::process::Command` with a bounded timeout and stdout byte cap so no extra
+/// OS threads are spawned and no `try_wait()` polling loop runs. Returns `None` when the
+/// probe command fails, times out, or exceeds the output cap so callers can preserve the
+/// last confirmed call state instead of treating a transient probe failure as idle.
 #[cfg(target_os = "linux")]
-fn probe_linux_call_activity() -> CallActivitySnapshot {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::thread;
+pub async fn probe_local_call_activity_async(
+    ignore_self_capture: bool,
+) -> Option<CallActivitySnapshot> {
+    let _ = ignore_self_capture;
+    run_cmd_bounded_async(
+        "pactl",
+        &["list", "source-outputs"],
+        LINUX_PACTL_PROBE_TIMEOUT,
+        LINUX_MAX_PACTL_OUTPUT_BYTES,
+    )
+    .await
+    .map(|text| parse_linux_source_outputs(&text))
+}
 
-    const PACTL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-    const MAX_PACTL_OUTPUT_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_PACTL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const LINUX_MAX_PACTL_OUTPUT_BYTES: u64 = 1024 * 1024;
 
-    let deadline = Instant::now() + PACTL_PROBE_TIMEOUT;
-    let Ok(mut child) = Command::new("pactl")
-        .args(["list", "source-outputs"])
+#[cfg(target_os = "linux")]
+async fn run_cmd_bounded_async(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: u64,
+) -> Option<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
-    else {
-        return CallActivitySnapshot::default();
-    };
+        .ok()?;
 
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return CallActivitySnapshot::default();
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return None;
     };
 
-    let (tx, rx) = mpsc::channel();
-    let reader = thread::spawn(move || {
+    let outcome = tokio::time::timeout(timeout, async {
         let mut buf = Vec::new();
-        let res = stdout
-            .take(MAX_PACTL_OUTPUT_BYTES)
-            .read_to_end(&mut buf)
-            .map(|_| buf);
-        let _ = tx.send(res);
-    });
-
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let Ok(Ok(bytes)) = rx.recv_timeout(remaining) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = reader.join();
-        return CallActivitySnapshot::default();
-    };
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+        let read_limit = max_bytes.saturating_add(1);
+        let read_res = stdout.take(read_limit).read_to_end(&mut buf).await;
+        if read_res.is_err() || buf.len() as u64 > max_bytes {
+            return None;
         }
-    };
+        let status = child.wait().await.ok()?;
+        status
+            .success()
+            .then(|| String::from_utf8_lossy(&buf).into_owned())
+    })
+    .await;
 
-    let _ = reader.join();
-
-    let Some(status) = status else {
-        return CallActivitySnapshot::default();
-    };
-    if !status.success() {
-        return CallActivitySnapshot::default();
+    if let Ok(Some(text)) = outcome {
+        Some(text)
+    } else {
+        if child.id().is_some() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        None
     }
+}
 
-    let text = String::from_utf8_lossy(&bytes);
-    parse_linux_source_outputs(&text)
+#[cfg(target_os = "linux")]
+fn probe_linux_call_activity() -> CallActivitySnapshot {
+    match crate::discover::run_cmd_bounded(
+        "pactl",
+        &["list", "source-outputs"],
+        LINUX_PACTL_PROBE_TIMEOUT,
+        LINUX_MAX_PACTL_OUTPUT_BYTES,
+    ) {
+        Some(text) => parse_linux_source_outputs(&text),
+        None => CallActivitySnapshot::default(),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1072,6 +1084,41 @@ Source Output #43
         assert_eq!(
             filtered_mixed.active_clients,
             vec!["ZOOM VoiceEngine".to_owned(), "hexchat".to_owned()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_run_cmd_bounded_async_enforces_exit_code_timeout_and_stdout_cap() {
+        let ok =
+            run_cmd_bounded_async("sh", &["-c", "printf hello"], Duration::from_secs(2), 64).await;
+        assert_eq!(ok.as_deref(), Some("hello"));
+
+        let nonzero = run_cmd_bounded_async(
+            "sh",
+            &["-c", "printf oops; exit 3"],
+            Duration::from_secs(2),
+            64,
+        )
+        .await;
+        assert_eq!(nonzero, None);
+
+        let exact_cap =
+            run_cmd_bounded_async("sh", &["-c", "printf 12345"], Duration::from_secs(2), 5).await;
+        assert_eq!(exact_cap.as_deref(), Some("12345"));
+
+        let truncated =
+            run_cmd_bounded_async("sh", &["-c", "printf 123456"], Duration::from_secs(2), 5).await;
+        assert_eq!(truncated, None);
+
+        let start = Instant::now();
+        let timed_out =
+            run_cmd_bounded_async("sh", &["-c", "sleep 5"], Duration::from_millis(120), 64).await;
+        assert_eq!(timed_out, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "expected async timeout kill to return promptly, elapsed={:?}",
+            start.elapsed()
         );
     }
 }

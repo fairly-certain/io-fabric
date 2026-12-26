@@ -12,6 +12,8 @@ pub mod discover;
 pub mod watcher;
 
 pub use bluetooth::{BluetoothStep, BluetoothSwapPlan, plan_bluetooth_swap};
+#[cfg(target_os = "linux")]
+pub use call_activity::probe_local_call_activity_async;
 pub use call_activity::{
     CallActivitySnapshot, CallPinTracker, CallPinTransition, DEFAULT_CALL_RELEASE_HYSTERESIS,
     client_matches_ignored, evaluate_macos_running_inputs, filter_ignored_clients,
@@ -25,4 +27,4 @@ pub use discover::{
 };
 #[cfg(target_os = "linux")]
 pub use watcher::LinuxAudioWatcher;
-pub use watcher::{AudioWatchEvent, is_audio_topology_event};
+pub use watcher::{AudioWatchEvent, is_audio_topology_event, is_source_output_event};

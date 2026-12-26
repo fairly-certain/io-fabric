@@ -5,12 +5,15 @@
 //! - Supervised auto-reconnecting peer links (sleep/wake/Wi-Fi recovery)
 //! - Periodic & on-demand hot-plug peripheral discovery
 
-use crate::live::{LiveAudioSuspend, LiveGainControl, LivePatchConfig, run_connected_session};
+use crate::live::{
+    LiveAudioSuspend, LiveGainControl, LivePatchConfig, SessionStats, run_connected_session,
+};
+#[cfg(not(target_os = "linux"))]
+use io_fabric_actuators::probe_local_call_activity;
 #[cfg(target_os = "linux")]
-use io_fabric_actuators::{AudioWatchEvent, LinuxAudioWatcher};
+use io_fabric_actuators::{AudioWatchEvent, LinuxAudioWatcher, probe_local_call_activity_async};
 use io_fabric_actuators::{
     CallActivitySnapshot, CallPinTracker, CallPinTransition, discover_local_manifest_full,
-    probe_local_call_activity,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use io_fabric_actuators::{discover_local_audio_endpoints, discover_local_bluetooth_devices};
@@ -76,11 +79,34 @@ pub(crate) struct DaemonConfig {
 
 struct ManagedPeer {
     snapshot: PeerLinkSnapshot,
+    live_stats: Arc<std::sync::Mutex<Option<SessionStats>>>,
     live_gain: LiveGainControl,
     live_suspend: LiveAudioSuspend,
     send_mic: bool,
     cancel: Arc<AtomicBool>,
     task: JoinHandle<()>,
+}
+
+fn apply_session_stats(snapshot: &mut PeerLinkSnapshot, stats: SessionStats) {
+    snapshot.rtt_ms = Some(stats.rtt_ms);
+    snapshot.remote_output_latency_ms = stats.remote_output_latency_ms;
+    snapshot.tx_packets = stats.tx_packets;
+    snapshot.rx_packets = stats.rx_packets;
+    snapshot.reordered_recovered = stats.reordered_recovered;
+    snapshot.fec_recovered = stats.fec_recovered;
+    snapshot.plc_concealed = stats.plc_concealed;
+    snapshot.dtx_suppressed_frames = stats.dtx_suppressed_frames;
+    stats
+        .active_profile
+        .clone_into(&mut snapshot.active_profile);
+    snapshot.fec_enabled = stats.fec_enabled;
+    snapshot.audio_queued_frames = stats.audio.queued_frames;
+    snapshot.audio_underruns = stats.audio.underruns;
+    snapshot.audio_overruns = stats.audio.overruns;
+    snapshot.audio_deadman = stats.audio.deadman_silenced;
+    snapshot.mic_queued_frames = stats.mic.queued_frames;
+    snapshot.mic_underruns = stats.mic.underruns;
+    snapshot.mic_deadman = stats.mic.deadman_silenced;
 }
 
 struct DaemonState {
@@ -109,7 +135,20 @@ impl DaemonState {
     fn snapshot(&self) -> DaemonStatus {
         let now = Instant::now();
         let trusted_peers = self.trust_store.load().unwrap_or_default();
-        let peers = self.peers.values().map(|p| p.snapshot.clone()).collect();
+        let peers = self
+            .peers
+            .values()
+            .map(|p| {
+                let mut snap = p.snapshot.clone();
+                if snap.state == PeerLinkState::Connected
+                    && let Ok(slot) = p.live_stats.lock()
+                    && let Some(stats) = *slot
+                {
+                    apply_session_stats(&mut snap, stats);
+                }
+                snap
+            })
+            .collect();
         let mut pinned_rules = self.arbiter.pinned_rules().clone();
         if self.os_call_busy_endpoints.is_empty()
             && let Some(peer) = &self.os_call_pinned_peer
@@ -218,6 +257,11 @@ impl DaemonState {
         self.peers
             .values()
             .any(|p| p.send_mic && matches!(p.snapshot.state, PeerLinkState::Connected))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_call_pending_unpin(&self) -> bool {
+        self.call_pin_tracker.is_pinned() && self.active_call_clients.is_empty()
     }
 
     fn apply_call_activity_snapshot(
@@ -396,13 +440,18 @@ pub(crate) async fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     println!("  Restored:    {restored_count} link(s)");
 
     // 1. Event-driven / off-lock hot-plug local device watcher.
+    let call_activity_notify = cfg.enable_call_watcher.then(|| Arc::new(Notify::new()));
     let (watch_stop_tx, watch_stop_rx) = tokio::sync::oneshot::channel();
-    let mut watch_task = spawn_local_device_watcher(Arc::clone(&state), watch_stop_rx);
+    let mut watch_task = spawn_local_device_watcher(
+        Arc::clone(&state),
+        call_activity_notify.clone(),
+        watch_stop_rx,
+    );
 
     // 1b. Lightweight off-lock OS call-activity watcher (auto-pin + hysteresis).
-    let call_watcher = if cfg.enable_call_watcher {
+    let call_watcher = if let Some(notify) = call_activity_notify {
         let (call_stop_tx, call_stop_rx) = tokio::sync::oneshot::channel();
-        let call_task = spawn_call_activity_watcher(Arc::clone(&state), call_stop_rx);
+        let call_task = spawn_call_activity_watcher(Arc::clone(&state), notify, call_stop_rx);
         Some((call_stop_tx, call_task))
     } else {
         None
@@ -533,6 +582,7 @@ async fn handle_inbound_quic(
         guard.is_peer_audio_suspended(&peer_id, Instant::now())
     };
 
+    let live_stats = Arc::new(std::sync::Mutex::new(None));
     let live_gain = LiveGainControl::new(0);
     let live_suspend = LiveAudioSuspend::new(initially_suspended);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -589,8 +639,7 @@ async fn handle_inbound_quic(
     };
 
     let cancel_session = Arc::clone(&cancel);
-    let st_update = Arc::clone(&state);
-    let pid_update = peer_id.clone();
+    let stats_sink = Arc::clone(&live_stats);
     let task = tokio::spawn(async move {
         let _ = run_connected_session(
             conn,
@@ -598,32 +647,9 @@ async fn handle_inbound_quic(
             Some((ctrl_tx, ctrl_rx)),
             Some(cancel_session),
             move |stats| {
-                let st_c = Arc::clone(&st_update);
-                let pid_c = pid_update.clone();
-                tokio::spawn(async move {
-                    let mut guard = st_c.lock().await;
-                    if let Some(entry) = guard.peers.get_mut(&pid_c) {
-                        entry.snapshot.rtt_ms = Some(stats.rtt_ms);
-                        entry.snapshot.remote_output_latency_ms = stats.remote_output_latency_ms;
-                        entry.snapshot.tx_packets = stats.tx_packets;
-                        entry.snapshot.rx_packets = stats.rx_packets;
-                        entry.snapshot.reordered_recovered = stats.reordered_recovered;
-                        entry.snapshot.fec_recovered = stats.fec_recovered;
-                        entry.snapshot.plc_concealed = stats.plc_concealed;
-                        entry.snapshot.dtx_suppressed_frames = stats.dtx_suppressed_frames;
-                        stats
-                            .active_profile
-                            .clone_into(&mut entry.snapshot.active_profile);
-                        entry.snapshot.fec_enabled = stats.fec_enabled;
-                        entry.snapshot.audio_queued_frames = stats.audio.queued_frames;
-                        entry.snapshot.audio_underruns = stats.audio.underruns;
-                        entry.snapshot.audio_overruns = stats.audio.overruns;
-                        entry.snapshot.audio_deadman = stats.audio.deadman_silenced;
-                        entry.snapshot.mic_queued_frames = stats.mic.queued_frames;
-                        entry.snapshot.mic_underruns = stats.mic.underruns;
-                        entry.snapshot.mic_deadman = stats.mic.deadman_silenced;
-                    }
-                });
+                if let Ok(mut slot) = stats_sink.lock() {
+                    *slot = Some(stats);
+                }
             },
         )
         .await;
@@ -637,6 +663,7 @@ async fn handle_inbound_quic(
         peer_id,
         ManagedPeer {
             snapshot,
+            live_stats,
             live_gain,
             live_suspend,
             send_mic: false,
@@ -692,10 +719,12 @@ fn install_supervised_peer_locked(
 
     let quic = Arc::clone(&guard.quic);
     let send_mic = spec.send_mic;
+    let live_stats = Arc::new(std::sync::Mutex::new(None));
     let task = spawn_supervised_outbound(
         spec,
         Arc::clone(state),
         quic,
+        Arc::clone(&live_stats),
         live_gain.clone(),
         live_suspend.clone(),
         Arc::clone(&cancel),
@@ -704,6 +733,7 @@ fn install_supervised_peer_locked(
         peer_id,
         ManagedPeer {
             snapshot,
+            live_stats,
             live_gain,
             live_suspend,
             send_mic,
@@ -720,6 +750,7 @@ fn spawn_supervised_outbound(
     spec: PeerLinkSpec,
     state: Arc<Mutex<DaemonState>>,
     quic: Arc<QuicPeer>,
+    live_stats: Arc<std::sync::Mutex<Option<SessionStats>>>,
     live_gain: LiveGainControl,
     live_suspend: LiveAudioSuspend,
     cancel: Arc<AtomicBool>,
@@ -788,6 +819,9 @@ fn spawn_supervised_outbound(
                             guard.arbiter.register_manifest(m.clone());
                         }
                         if let Some(entry) = guard.peers.get_mut(&peer_id) {
+                            if let Ok(mut slot) = entry.live_stats.lock() {
+                                *slot = None;
+                            }
                             entry.snapshot.state = PeerLinkState::Connected;
                             entry.snapshot.fingerprint = Some(remote_fp);
                             entry.snapshot.rtt_ms = Some(conn.rtt().as_millis() as u32);
@@ -825,42 +859,16 @@ fn spawn_supervised_outbound(
                         ttl_secs: 0,
                     };
 
-                    let st_u = Arc::clone(&state);
-                    let pid_u = peer_id.clone();
+                    let stats_sink = Arc::clone(&live_stats);
                     let _ = run_connected_session(
                         conn,
                         live_cfg,
                         ctrl,
                         Some(Arc::clone(&cancel)),
                         move |stats| {
-                            let st_c = Arc::clone(&st_u);
-                            let pid_c = pid_u.clone();
-                            tokio::spawn(async move {
-                                let mut guard = st_c.lock().await;
-                                if let Some(entry) = guard.peers.get_mut(&pid_c) {
-                                    entry.snapshot.rtt_ms = Some(stats.rtt_ms);
-                                    entry.snapshot.remote_output_latency_ms =
-                                        stats.remote_output_latency_ms;
-                                    entry.snapshot.tx_packets = stats.tx_packets;
-                                    entry.snapshot.rx_packets = stats.rx_packets;
-                                    entry.snapshot.reordered_recovered = stats.reordered_recovered;
-                                    entry.snapshot.fec_recovered = stats.fec_recovered;
-                                    entry.snapshot.plc_concealed = stats.plc_concealed;
-                                    entry.snapshot.dtx_suppressed_frames =
-                                        stats.dtx_suppressed_frames;
-                                    stats
-                                        .active_profile
-                                        .clone_into(&mut entry.snapshot.active_profile);
-                                    entry.snapshot.fec_enabled = stats.fec_enabled;
-                                    entry.snapshot.audio_queued_frames = stats.audio.queued_frames;
-                                    entry.snapshot.audio_underruns = stats.audio.underruns;
-                                    entry.snapshot.audio_overruns = stats.audio.overruns;
-                                    entry.snapshot.audio_deadman = stats.audio.deadman_silenced;
-                                    entry.snapshot.mic_queued_frames = stats.mic.queued_frames;
-                                    entry.snapshot.mic_underruns = stats.mic.underruns;
-                                    entry.snapshot.mic_deadman = stats.mic.deadman_silenced;
-                                }
-                            });
+                            if let Ok(mut slot) = stats_sink.lock() {
+                                *slot = Some(stats);
+                            }
                         },
                     )
                     .await;
@@ -892,6 +900,11 @@ fn spawn_supervised_outbound(
 async fn update_peer_state(state: &Arc<Mutex<DaemonState>>, peer_id: &PeerId, new: PeerLinkState) {
     let mut guard = state.lock().await;
     if let Some(entry) = guard.peers.get_mut(peer_id) {
+        if new != PeerLinkState::Connected
+            && let Ok(mut slot) = entry.live_stats.lock()
+        {
+            *slot = None;
+        }
         entry.snapshot.state = new;
     }
 }
@@ -1302,8 +1315,59 @@ async fn refresh_bluetooth_off_lock(state: &Arc<Mutex<DaemonState>>) {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_CALL_SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(target_os = "linux")]
+const LINUX_CALL_HYSTERESIS_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const LINUX_CALL_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
 fn spawn_call_activity_watcher(
     state: Arc<Mutex<DaemonState>>,
+    notify: Arc<Notify>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut safety_tick = tokio::time::interval(LINUX_CALL_SAFETY_POLL_INTERVAL);
+        safety_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        let mut recheck_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                () = notify.notified() => {}
+                _ = safety_tick.tick() => {}
+                () = async {
+                    if let Some(d) = recheck_deadline {
+                        tokio::time::sleep_until(d).await;
+                    }
+                }, if recheck_deadline.is_some() => {}
+            }
+
+            let ignore_self = state.lock().await.is_self_mic_sending();
+            let Some(snapshot) = probe_local_call_activity_async(ignore_self).await else {
+                // Transient `pactl` timeout or failure: keep last confirmed call state and retry.
+                recheck_deadline =
+                    Some(tokio::time::Instant::now() + LINUX_CALL_PROBE_RETRY_INTERVAL);
+                continue;
+            };
+            let pending_unpin = {
+                let mut guard = state.lock().await;
+                guard.apply_call_activity_snapshot(&snapshot, Instant::now());
+                guard.is_call_pending_unpin()
+            };
+            recheck_deadline = pending_unpin
+                .then(|| tokio::time::Instant::now() + LINUX_CALL_HYSTERESIS_RECHECK_INTERVAL);
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_call_activity_watcher(
+    state: Arc<Mutex<DaemonState>>,
+    _notify: Arc<Notify>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1336,10 +1400,12 @@ fn spawn_call_activity_watcher(
 #[cfg(target_os = "linux")]
 fn spawn_local_device_watcher(
     state: Arc<Mutex<DaemonState>>,
+    call_activity_notify: Option<Arc<Notify>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut watcher = LinuxAudioWatcher::spawn_default();
+        let mut watcher =
+            LinuxAudioWatcher::spawn_default_with_call_notify(call_activity_notify.clone());
         let mut bt_tick = tokio::time::interval(Duration::from_secs(60));
         bt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         bt_tick.tick().await;
@@ -1355,6 +1421,11 @@ fn spawn_local_device_watcher(
                         Some(AudioWatchEvent::TopologyChanged | AudioWatchEvent::FallbackTick) => {
                             refresh_audio_off_lock(&state).await;
                         }
+                        Some(AudioWatchEvent::SourceOutputChanged) => {
+                            if let Some(notify) = &call_activity_notify {
+                                notify.notify_one();
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -1369,6 +1440,7 @@ fn spawn_local_device_watcher(
 #[cfg(target_os = "macos")]
 fn spawn_local_device_watcher(
     state: Arc<Mutex<DaemonState>>,
+    _call_activity_notify: Option<Arc<Notify>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1397,6 +1469,7 @@ fn spawn_local_device_watcher(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn spawn_local_device_watcher(
     state: Arc<Mutex<DaemonState>>,
+    _call_activity_notify: Option<Arc<Notify>>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -2074,6 +2147,7 @@ mod tests {
                     remote_output_latency_ms: 0,
                     remote_manifest: None,
                 },
+                live_stats: Arc::new(std::sync::Mutex::new(None)),
                 live_gain: LiveGainControl::new(0),
                 live_suspend: LiveAudioSuspend::new(false),
                 send_mic: false,
@@ -2490,5 +2564,74 @@ mod tests {
         .unwrap();
 
         daemon_handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_stats_updates_flow_into_daemon_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_test_daemon_state(dir.path(), PeerId::new("mac").unwrap());
+        let peer_id = PeerId::new("linux-desk").unwrap();
+
+        let stats_sink = {
+            let mut guard = state.lock().await;
+            insert_test_peer(&mut guard, peer_id.clone());
+            // Before any stats tick arrives, initial handshake RTT is preserved.
+            let initial = guard.snapshot();
+            assert_eq!(initial.peers[0].rtt_ms, Some(1));
+            assert_eq!(initial.peers[0].tx_packets, 0);
+            Arc::clone(&guard.peers.get(&peer_id).unwrap().live_stats)
+        };
+
+        let sample = SessionStats {
+            rtt_ms: 17,
+            remote_output_latency_ms: 240,
+            tx_packets: 500,
+            rx_packets: 498,
+            reordered_recovered: 3,
+            fec_recovered: 2,
+            plc_concealed: 1,
+            dtx_suppressed_frames: 42,
+            active_profile: "Wi-Fi FEC",
+            fec_enabled: true,
+            audio: io_fabric_audio::RingStats {
+                queued_frames: 1920,
+                target_frames: 1920,
+                underruns: 4,
+                overruns: 5,
+                out_of_order_dropped: 0,
+                deadman_silenced: 6,
+                revoked: false,
+            },
+            mic: io_fabric_audio::RingStats {
+                queued_frames: 480,
+                target_frames: 480,
+                underruns: 7,
+                overruns: 0,
+                out_of_order_dropped: 0,
+                deadman_silenced: 8,
+                revoked: false,
+            },
+        };
+        *stats_sink.lock().unwrap() = Some(sample);
+
+        let snap = state.lock().await.snapshot();
+        let peer = &snap.peers[0];
+        assert_eq!(peer.rtt_ms, Some(17));
+        assert_eq!(peer.remote_output_latency_ms, 240);
+        assert_eq!(peer.tx_packets, 500);
+        assert_eq!(peer.rx_packets, 498);
+        assert_eq!(peer.reordered_recovered, 3);
+        assert_eq!(peer.fec_recovered, 2);
+        assert_eq!(peer.plc_concealed, 1);
+        assert_eq!(peer.dtx_suppressed_frames, 42);
+        assert_eq!(peer.active_profile, "Wi-Fi FEC");
+        assert!(peer.fec_enabled);
+        assert_eq!(peer.audio_queued_frames, 1920);
+        assert_eq!(peer.audio_underruns, 4);
+        assert_eq!(peer.audio_overruns, 5);
+        assert_eq!(peer.audio_deadman, 6);
+        assert_eq!(peer.mic_queued_frames, 480);
+        assert_eq!(peer.mic_underruns, 7);
+        assert_eq!(peer.mic_deadman, 8);
     }
 }

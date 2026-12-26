@@ -5,16 +5,13 @@
 pub enum AudioWatchEvent {
     /// One or more relevant audio topology events occurred (debounced).
     TopologyChanged,
+    /// One or more `source-output` events occurred (debounced).
+    SourceOutputChanged,
     /// Periodic fallback timer elapsed.
     FallbackTick,
 }
 
-/// Return `true` when a `pactl subscribe` line describes an audio topology change.
-///
-/// Matches whole tokens of `Event '<action>' on <object> #<id>` (or without `#<id>`),
-/// accepting only `<action>` in `{new, remove, change}` and `<object>` in
-/// `{sink, source, card, server}`.
-pub fn is_audio_topology_event(line: &str) -> bool {
+fn matches_pactl_event(line: &str, objects: &[&str]) -> bool {
     let line = line.trim();
     let Some(rest) = line.strip_prefix("Event '") else {
         return false;
@@ -30,7 +27,7 @@ pub fn is_audio_topology_event(line: &str) -> bool {
     let Some(object) = tail.next() else {
         return false;
     };
-    if !matches!(object, "sink" | "source" | "card" | "server") {
+    if !objects.contains(&object) {
         return false;
     }
 
@@ -43,18 +40,34 @@ pub fn is_audio_topology_event(line: &str) -> bool {
     }
 }
 
+/// Return `true` when a `pactl subscribe` line describes an audio topology change.
+///
+/// Matches whole tokens of `Event '<action>' on <object> #<id>` (or without `#<id>`),
+/// accepting only `<action>` in `{new, remove, change}` and `<object>` in
+/// `{sink, source, card, server}`.
+pub fn is_audio_topology_event(line: &str) -> bool {
+    matches_pactl_event(line, &["sink", "source", "card", "server"])
+}
+
+/// Return `true` when a `pactl subscribe` line describes a `source-output` change
+/// (used to trigger immediate busy-call detection probes on Linux).
+pub fn is_source_output_event(line: &str) -> bool {
+    matches_pactl_event(line, &["source-output"])
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{DEFAULT_DEBOUNCE, DEFAULT_FALLBACK_INTERVAL, LinuxAudioWatcher};
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{AudioWatchEvent, is_audio_topology_event};
+    use super::{AudioWatchEvent, is_audio_topology_event, is_source_output_event};
     use std::process::Stdio;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
     use tokio::process::{Child, ChildStdout, Command};
     use tokio::sync::mpsc::error::TrySendError;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot};
     use tokio::task::JoinHandle;
     use tokio::time::{Instant, MissedTickBehavior};
 
@@ -86,15 +99,36 @@ mod linux {
     impl LinuxAudioWatcher {
         /// Spawn a watcher using [`DEFAULT_DEBOUNCE`] (250 ms) and [`DEFAULT_FALLBACK_INTERVAL`] (60 s).
         pub fn spawn_default() -> Self {
-            Self::spawn(DEFAULT_DEBOUNCE, DEFAULT_FALLBACK_INTERVAL)
+            Self::spawn_with_call_notify(DEFAULT_DEBOUNCE, DEFAULT_FALLBACK_INTERVAL, None)
+        }
+
+        /// Spawn a watcher using default timings that delivers debounced `source-output`
+        /// notifications directly to `call_notify` without waiting behind topology discovery.
+        pub fn spawn_default_with_call_notify(call_notify: Option<Arc<Notify>>) -> Self {
+            Self::spawn_with_call_notify(DEFAULT_DEBOUNCE, DEFAULT_FALLBACK_INTERVAL, call_notify)
         }
 
         /// Spawn a watcher with explicit debounce and periodic fallback intervals.
         pub fn spawn(debounce: Duration, fallback_interval: Duration) -> Self {
+            Self::spawn_with_call_notify(debounce, fallback_interval, None)
+        }
+
+        /// Spawn a watcher with explicit intervals and an optional direct `source-output` notifier.
+        pub fn spawn_with_call_notify(
+            debounce: Duration,
+            fallback_interval: Duration,
+            call_notify: Option<Arc<Notify>>,
+        ) -> Self {
             let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let safe_fallback = fallback_interval.max(Duration::from_millis(1));
-            let task = tokio::spawn(run_watcher_loop(tx, shutdown_rx, debounce, safe_fallback));
+            let task = tokio::spawn(run_watcher_loop(
+                tx,
+                shutdown_rx,
+                debounce,
+                safe_fallback,
+                call_notify,
+            ));
             Self {
                 rx,
                 shutdown_tx: Some(shutdown_tx),
@@ -238,6 +272,7 @@ mod linux {
         mut shutdown_rx: oneshot::Receiver<()>,
         debounce: Duration,
         fallback_interval: Duration,
+        call_notify: Option<Arc<Notify>>,
     ) {
         let mut fallback = tokio::time::interval(fallback_interval);
         fallback.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -246,7 +281,8 @@ mod linux {
         let mut child: Option<Child> = None;
         let mut reader: Option<BufReader<ChildStdout>> = None;
         let mut retry_at: Option<Instant> = None;
-        let mut debounce_deadline: Option<Instant> = None;
+        let mut topology_debounce_deadline: Option<Instant> = None;
+        let mut source_output_debounce_deadline: Option<Instant> = None;
         let mut line_buf = Vec::with_capacity(256);
         let mut line_truncated = false;
 
@@ -277,9 +313,18 @@ mod linux {
                         break;
                     }
                 }
-                () = sleep_until_opt(debounce_deadline), if debounce_deadline.is_some() => {
-                    debounce_deadline = None;
+                () = sleep_until_opt(topology_debounce_deadline), if topology_debounce_deadline.is_some() => {
+                    topology_debounce_deadline = None;
                     if !emit_event(&tx, AudioWatchEvent::TopologyChanged) {
+                        reap_child(&mut child).await;
+                        break;
+                    }
+                }
+                () = sleep_until_opt(source_output_debounce_deadline), if source_output_debounce_deadline.is_some() => {
+                    source_output_debounce_deadline = None;
+                    if let Some(notify) = &call_notify {
+                        notify.notify_one();
+                    } else if !emit_event(&tx, AudioWatchEvent::SourceOutputChanged) {
                         reap_child(&mut child).await;
                         break;
                     }
@@ -290,10 +335,14 @@ mod linux {
                 line_res = read_from_opt(&mut reader, &mut line_buf, &mut line_truncated), if reader.is_some() => {
                     match line_res {
                         Ok(ReadLineOutcome::Line) => {
-                            if let Ok(line) = std::str::from_utf8(&line_buf)
-                                && is_audio_topology_event(line)
-                            {
-                                debounce_deadline = Some(Instant::now() + debounce);
+                            if let Ok(line) = std::str::from_utf8(&line_buf) {
+                                if is_audio_topology_event(line) {
+                                    topology_debounce_deadline
+                                        .get_or_insert_with(|| Instant::now() + debounce);
+                                } else if is_source_output_event(line) {
+                                    source_output_debounce_deadline
+                                        .get_or_insert_with(|| Instant::now() + debounce);
+                                }
                             }
                             line_buf.clear();
                         }
@@ -326,6 +375,27 @@ mod tests {
         assert!(is_audio_topology_event("Event 'change' on server"));
         assert!(is_audio_topology_event("Event 'new' on server #0\r\n"));
         assert!(is_audio_topology_event("  Event 'remove' on sink #100  "));
+    }
+
+    #[test]
+    fn accepts_relevant_pactl_source_output_events() {
+        assert!(is_source_output_event("Event 'new' on source-output #12"));
+        assert!(is_source_output_event(
+            "Event 'remove' on source-output #44"
+        ));
+        assert!(is_source_output_event(
+            "Event 'change' on source-output #99"
+        ));
+        assert!(is_source_output_event("Event 'new' on source-output"));
+        assert!(!is_source_output_event("Event 'new' on sink #1"));
+        assert!(!is_source_output_event("Event 'new' on source #1"));
+        assert!(!is_source_output_event(
+            "Event 'unknown' on source-output #1"
+        ));
+        assert!(!is_source_output_event("Event 'new' on source-output #abc"));
+        assert!(!is_source_output_event(
+            "Event 'new' on source-output #1 extra"
+        ));
     }
 
     #[test]

@@ -8,11 +8,17 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
-use std::process::Command;
-use std::sync::OnceLock;
+use std::process::{Command, Stdio};
+use std::sync::{OnceLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const MAX_HOSTNAME_FILE_BYTES: u64 = 256;
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEM_PROFILER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CMD_OUTPUT_BYTES: u64 = 1024 * 1024;
+const CMD_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 static HOSTNAME_CACHE: OnceLock<String> = OnceLock::new();
 
@@ -86,8 +92,13 @@ pub fn discover_local_bluetooth_devices() -> Vec<BluetoothDeviceInfo> {
             parse_linux_bluetoothctl_devices(&raw, &connected)
         })
     } else if cfg!(target_os = "macos") {
-        let json =
-            run_cmd("system_profiler", &["SPBluetoothDataType", "-json"]).unwrap_or_default();
+        let json = run_cmd_bounded(
+            "system_profiler",
+            &["SPBluetoothDataType", "-json"],
+            SYSTEM_PROFILER_TIMEOUT,
+            MAX_CMD_OUTPUT_BYTES,
+        )
+        .unwrap_or_default();
         if json.trim().is_empty() {
             Vec::new()
         } else {
@@ -557,11 +568,86 @@ fn read_etc_hostname() -> Option<String> {
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    run_cmd_bounded(program, args, DEFAULT_CMD_TIMEOUT, MAX_CMD_OUTPUT_BYTES)
+}
+
+/// Run a subprocess with a wall-clock timeout and strict stdout byte cap.
+///
+/// Kills and reaps the child if it exceeds `timeout`, writes more than `max_bytes`
+/// to stdout, or fails to read stdout. Returns `None` on non-zero exit status.
+pub(crate) fn run_cmd_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: u64,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let read_limit = max_bytes.saturating_add(1);
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout.take(read_limit).read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(res);
+    });
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Ok(Ok(bytes)) = rx.recv_timeout(remaining) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        // Detach the reader thread on timeout/error: a descendant process may still hold
+        // the inherited stdout fd open after the direct child is reaped, and joining here
+        // would block the caller past the deadline.
+        drop(reader);
+        return None;
+    };
+
+    if bytes.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        return None;
+    }
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(CMD_WAIT_POLL_INTERVAL);
+                thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let _ = reader.join();
+    status
+        .filter(std::process::ExitStatus::success)
+        .map(|_| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn sanitise_id(raw: &str) -> String {
@@ -757,6 +843,36 @@ mod tests {
         assert!(
             eps.is_ok(),
             "expected Ok from local audio discovery: {eps:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_bounded_enforces_exit_code_timeout_and_stdout_cap() {
+        let ok = run_cmd_bounded("sh", &["-c", "printf hello"], Duration::from_secs(2), 64);
+        assert_eq!(ok.as_deref(), Some("hello"));
+
+        let nonzero = run_cmd_bounded(
+            "sh",
+            &["-c", "printf oops; exit 3"],
+            Duration::from_secs(2),
+            64,
+        );
+        assert_eq!(nonzero, None);
+
+        let exact_cap = run_cmd_bounded("sh", &["-c", "printf 12345"], Duration::from_secs(2), 5);
+        assert_eq!(exact_cap.as_deref(), Some("12345"));
+
+        let truncated = run_cmd_bounded("sh", &["-c", "printf 123456"], Duration::from_secs(2), 5);
+        assert_eq!(truncated, None);
+
+        let start = Instant::now();
+        let timed_out = run_cmd_bounded("sh", &["-c", "sleep 1"], Duration::from_millis(120), 64);
+        assert_eq!(timed_out, None);
+        assert!(
+            start.elapsed() < Duration::from_millis(700),
+            "expected timeout kill to return promptly even if a child forks, elapsed={:?}",
+            start.elapsed()
         );
     }
 }
