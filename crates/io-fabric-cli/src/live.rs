@@ -822,6 +822,8 @@ where
         tasks.push(tokio::spawn(async move {
             let mut prev_lost = 0u64;
             let mut prev_rx = 0u64;
+            #[cfg(target_os = "macos")]
+            let mut last_reopen_err: Option<String> = None;
             let mut fb_tick = tokio::time::interval(Duration::from_millis(500));
             fb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Wait one full 500 ms interval before emitting the first rolling window.
@@ -830,6 +832,36 @@ where
                 fb_tick.tick().await;
                 if !running_fb.load(Ordering::Acquire) {
                     break;
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(pb) = &mac_pb_fb {
+                    let pb_check = Arc::clone(pb);
+                    match tokio::task::spawn_blocking(move || pb_check.check_and_reopen_if_needed())
+                        .await
+                    {
+                        Ok(Ok(Some((name, rate, hw_lat)))) => {
+                            last_reopen_err = None;
+                            println!(
+                                "Reopened macOS CoreAudio output: {name} ({rate} Hz direct CoreAudio lock-free ASRC, hw_lat={hw_lat:.1}ms)"
+                            );
+                        }
+                        Ok(Ok(None)) => {
+                            last_reopen_err = None;
+                        }
+                        Ok(Err(err)) => {
+                            let msg = err.to_string();
+                            if last_reopen_err.as_deref() != Some(msg.as_str()) {
+                                eprintln!("macOS CoreAudio output reopen pending: {msg}");
+                                last_reopen_err = Some(msg);
+                            }
+                        }
+                        Err(join_err) => {
+                            eprintln!("macOS CoreAudio reopen worker failed: {join_err}");
+                        }
+                    }
+                    if !running_fb.load(Ordering::Acquire) {
+                        break;
+                    }
                 }
                 let cur_lost = lost_fb.load(Ordering::Relaxed);
                 let cur_rx = dec_rx_fb.load(Ordering::Relaxed);

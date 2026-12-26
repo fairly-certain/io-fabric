@@ -20,6 +20,38 @@ pub fn clamp_output_buffer_frames(min: u32, max: u32) -> u32 {
     PREFERRED_OUTPUT_BUFFER_FRAMES.clamp(lo, hi)
 }
 
+/// Decide whether a `CoreAudio` playback stream needs reopening given an explicit stream error
+/// flag (`DeviceNotAvailable` / `StreamInvalidated` / `DeviceChanged`), whether the stream
+/// follows the macOS system default output, and the active vs current default output name/rate.
+#[must_use]
+pub fn should_reopen_playback(
+    needs_reopen_flag: bool,
+    follows_default: bool,
+    active_device: &str,
+    active_rate_hz: u32,
+    current_default_device: Option<&str>,
+    current_default_rate_hz: Option<u32>,
+) -> bool {
+    if needs_reopen_flag {
+        return true;
+    }
+    if !follows_default {
+        return false;
+    }
+    if let Some(cur_dev) = current_default_device
+        && cur_dev != active_device
+    {
+        return true;
+    }
+    if let Some(cur_rate) = current_default_rate_hz
+        && cur_rate > 0
+        && cur_rate != active_rate_hz
+    {
+        return true;
+    }
+    false
+}
+
 /// Compute total `CoreAudio` output hardware latency in milliseconds from frame counts.
 ///
 /// Sums device latency, output stream latency, safety offset, and active I/O buffer size,
@@ -57,7 +89,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 #[cfg(target_os = "macos")]
 use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
@@ -152,27 +184,135 @@ impl MacAudioCapture {
     }
 }
 
-/// Live macOS `CoreAudio` output pulling directly from a lock-free adaptive cubic ASRC ring.
 #[cfg(target_os = "macos")]
-pub struct MacAudioPlayback {
+struct ActivePlayback {
     _stream: Stream,
-    input: Mutex<LockFreeAudioInput>,
+    input: LockFreeAudioInput,
     control: LockFreeAudioControl,
-    gain_bits: Arc<AtomicU32>,
+    /// Per-stream reopen flag so a late callback from a superseded stream can never trigger a
+    /// spurious double-reopen on its replacement.
+    needs_reopen: Arc<AtomicBool>,
     device_name: String,
     out_rate_hz: u32,
     initial_hw_latency_ms: f64,
 }
 
+/// Live macOS `CoreAudio` output pulling directly from a lock-free adaptive cubic ASRC ring.
+///
+/// Automatically tracks stream invalidation / disconnect errors and macOS default output route
+/// changes (for example Bluetooth headset connect/disconnect or HFP <-> A2DP rate switches) so
+/// callers can reopen onto the live hardware device via [`Self::check_and_reopen_if_needed`]
+/// without tearing down the QUIC transport.
+#[cfg(target_os = "macos")]
+pub struct MacAudioPlayback {
+    inner: Mutex<ActivePlayback>,
+    device_filter: Option<String>,
+    in_sample_rate_hz: u32,
+    epoch_start: Instant,
+    gain_bits: Arc<AtomicU32>,
+    revoked: Arc<AtomicBool>,
+}
+
 #[cfg(target_os = "macos")]
 impl std::fmt::Debug for MacAudioPlayback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (device_name, out_rate_hz, initial_hw_latency_ms, needs_reopen) =
+            self.inner.lock().map_or_else(
+                |_| ("<poisoned>".to_owned(), 0, 0.0, false),
+                |g| {
+                    (
+                        g.device_name.clone(),
+                        g.out_rate_hz,
+                        g.initial_hw_latency_ms,
+                        g.needs_reopen.load(Ordering::Relaxed),
+                    )
+                },
+            );
         f.debug_struct("MacAudioPlayback")
-            .field("device_name", &self.device_name)
-            .field("out_rate_hz", &self.out_rate_hz)
-            .field("initial_hw_latency_ms", &self.initial_hw_latency_ms)
+            .field("device_name", &device_name)
+            .field("out_rate_hz", &out_rate_hz)
+            .field("initial_hw_latency_ms", &initial_hw_latency_ms)
+            .field("needs_reopen", &needs_reopen)
             .finish_non_exhaustive()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn open_active_playback(
+    device_filter: Option<&str>,
+    in_sample_rate_hz: u32,
+    gain_bits: &Arc<AtomicU32>,
+    epoch_start: Instant,
+) -> Result<ActivePlayback, AudioError> {
+    let needs_reopen = Arc::new(AtomicBool::new(false));
+    let host = cpal::default_host();
+    let device = select_output_device(&host, device_filter)?;
+    let device_name = device_display_name(&device, "unknown-output");
+    let supported = device
+        .default_output_config()
+        .map_err(|e| AudioError::Backend(format!("default output config: {e}")))?;
+
+    let out_rate_hz = supported.sample_rate();
+    let default_config: StreamConfig = supported.config();
+    let sample_format = supported.sample_format();
+
+    let (stream, input, control) = match *supported.buffer_size() {
+        SupportedBufferSize::Range { min, max } => {
+            let target_frames = clamp_output_buffer_frames(min, max);
+            let mut fixed_config = default_config;
+            fixed_config.buffer_size = BufferSize::Fixed(target_frames);
+            match build_output_stream_with_config(
+                &device,
+                in_sample_rate_hz,
+                sample_format,
+                fixed_config,
+                Arc::clone(gain_bits),
+                Arc::clone(&needs_reopen),
+                epoch_start,
+            ) {
+                Ok(built) => built,
+                Err(err) => {
+                    eprintln!(
+                        "macOS CoreAudio: failed to open output stream with fixed buffer {target_frames} frames on {device_name:?} ({err}); retrying with default buffer size"
+                    );
+                    build_output_stream_with_config(
+                        &device,
+                        in_sample_rate_hz,
+                        sample_format,
+                        default_config,
+                        Arc::clone(gain_bits),
+                        Arc::clone(&needs_reopen),
+                        epoch_start,
+                    )?
+                }
+            }
+        }
+        SupportedBufferSize::Unknown => build_output_stream_with_config(
+            &device,
+            in_sample_rate_hz,
+            sample_format,
+            default_config,
+            Arc::clone(gain_bits),
+            Arc::clone(&needs_reopen),
+            epoch_start,
+        )?,
+    };
+    stream
+        .play()
+        .map_err(|e| AudioError::Backend(format!("start output stream: {e}")))?;
+
+    let initial_hw_latency_ms =
+        hw_latency_ffi::query_output_latency_ms(&device_name, out_rate_hz).unwrap_or(0.0);
+
+    Ok(ActivePlayback {
+        _stream: stream,
+        input,
+        control,
+        needs_reopen,
+        device_name,
+        out_rate_hz,
+        initial_hw_latency_ms,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -184,127 +324,183 @@ impl MacAudioPlayback {
         gain_tenths_db: i16,
         epoch_start: Instant,
     ) -> Result<Self, AudioError> {
-        let host = cpal::default_host();
-        let device = select_output_device(&host, device_filter)?;
-        let device_name = device_display_name(&device, "unknown-output");
-        let supported = device
-            .default_output_config()
-            .map_err(|e| AudioError::Backend(format!("default output config: {e}")))?;
-
-        let out_rate_hz = supported.sample_rate();
-        let default_config: StreamConfig = supported.config();
-        let sample_format = supported.sample_format();
         let gain_bits = Arc::new(AtomicU32::new(
             tenths_db_to_linear(gain_tenths_db).to_bits(),
         ));
-
-        let (stream, input, control) = match *supported.buffer_size() {
-            SupportedBufferSize::Range { min, max } => {
-                let target_frames = clamp_output_buffer_frames(min, max);
-                let mut fixed_config = default_config;
-                fixed_config.buffer_size = BufferSize::Fixed(target_frames);
-                match build_output_stream_with_config(
-                    &device,
-                    in_sample_rate_hz,
-                    sample_format,
-                    fixed_config,
-                    Arc::clone(&gain_bits),
-                    epoch_start,
-                ) {
-                    Ok(built) => built,
-                    Err(err) => {
-                        eprintln!(
-                            "macOS CoreAudio: failed to open output stream with fixed buffer {target_frames} frames on {device_name:?} ({err}); retrying with default buffer size"
-                        );
-                        build_output_stream_with_config(
-                            &device,
-                            in_sample_rate_hz,
-                            sample_format,
-                            default_config,
-                            Arc::clone(&gain_bits),
-                            epoch_start,
-                        )?
-                    }
-                }
-            }
-            SupportedBufferSize::Unknown => build_output_stream_with_config(
-                &device,
-                in_sample_rate_hz,
-                sample_format,
-                default_config,
-                Arc::clone(&gain_bits),
-                epoch_start,
-            )?,
-        };
-        stream
-            .play()
-            .map_err(|e| AudioError::Backend(format!("start output stream: {e}")))?;
-
-        let initial_hw_latency_ms =
-            hw_latency_ffi::query_output_latency_ms(&device_name, out_rate_hz).unwrap_or(0.0);
+        let active =
+            open_active_playback(device_filter, in_sample_rate_hz, &gain_bits, epoch_start)?;
 
         Ok(Self {
-            _stream: stream,
-            input: Mutex::new(input),
-            control,
+            inner: Mutex::new(active),
+            device_filter: device_filter.map(str::to_owned),
+            in_sample_rate_hz,
+            epoch_start,
             gain_bits,
-            device_name,
-            out_rate_hz,
-            initial_hw_latency_ms,
+            revoked: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// Name of the opened `CoreAudio` output device.
+    /// Check whether the underlying `CoreAudio` stream disconnected, changed sample rate, or the
+    /// macOS default output route changed (when `device_filter` is `None`), and seamlessly reopen
+    /// on the live output device without blocking the real-time audio thread.
+    ///
+    /// Returns `Ok(Some((device_name, out_rate_hz, hw_latency_ms)))` when a reopen occurred.
+    pub fn check_and_reopen_if_needed(&self) -> Result<Option<(String, u32, f64)>, AudioError> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (active_device, active_rate, active_reopen_flag) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.device_name.clone(),
+                guard.out_rate_hz,
+                Arc::clone(&guard.needs_reopen),
+            )
+        };
+        let follows_default = self.device_filter.is_none();
+        let (cur_dev, cur_rate) = if follows_default {
+            let host = cpal::default_host();
+            match host.default_output_device() {
+                Some(dev) => {
+                    let name = dev.description().ok().map(|d| d.name().to_owned());
+                    let rate = dev.default_output_config().ok().map(|c| c.sample_rate());
+                    (name, rate)
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let flag = active_reopen_flag.load(Ordering::Acquire);
+        if !should_reopen_playback(
+            flag,
+            follows_default,
+            &active_device,
+            active_rate,
+            cur_dev.as_deref(),
+            cur_rate,
+        ) {
+            return Ok(None);
+        }
+
+        // Open the replacement with its own fresh `needs_reopen` flag outside `self.inner` so any
+        // late error callback from the superseded stream never re-arms the new stream. On error,
+        // `active_reopen_flag` remains set (or gets set) so the next 500 ms tick retries cleanly.
+        let next = match open_active_playback(
+            self.device_filter.as_deref(),
+            self.in_sample_rate_hz,
+            &self.gain_bits,
+            self.epoch_start,
+        ) {
+            Ok(pb) => pb,
+            Err(err) => {
+                active_reopen_flag.store(true, Ordering::Release);
+                return Err(err);
+            }
+        };
+
+        let summary = (
+            next.device_name.clone(),
+            next.out_rate_hz,
+            next.initial_hw_latency_ms,
+        );
+        let to_drop = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.revoked.load(Ordering::Acquire) {
+                next
+            } else {
+                std::mem::replace(&mut *guard, next)
+            }
+        };
+        // Revoke and drop either the superseded stream or the unneeded replacement outside lock.
+        to_drop.control.revoke();
+        drop(to_drop);
+        if self.revoked.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Ok(Some(summary))
+    }
+
+    /// Name of the currently opened `CoreAudio` output device.
     #[must_use]
-    pub fn device_name(&self) -> &str {
-        &self.device_name
+    pub fn device_name(&self) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .device_name
+            .clone()
     }
 
     /// Output sample rate reported by `CoreAudio` (for example 44,100 Hz on Bluetooth A2DP).
     #[must_use]
-    pub const fn output_sample_rate_hz(&self) -> u32 {
-        self.out_rate_hz
+    pub fn output_sample_rate_hz(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .out_rate_hz
     }
 
     /// Total `CoreAudio` output hardware latency in milliseconds, queried live from HAL
     /// properties so mid-session Bluetooth codec or buffer-size changes are reflected.
     #[must_use]
     pub fn hardware_output_latency_ms(&self) -> f64 {
-        hw_latency_ffi::query_output_latency_ms(&self.device_name, self.out_rate_hz)
-            .unwrap_or(self.initial_hw_latency_ms)
+        let (device_name, out_rate_hz, fallback) = {
+            let g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                g.device_name.clone(),
+                g.out_rate_hz,
+                g.initial_hw_latency_ms,
+            )
+        };
+        hw_latency_ffi::query_output_latency_ms(&device_name, out_rate_hz).unwrap_or(fallback)
     }
 
     /// Push one sequenced incoming 48 kHz stereo S16LE packet into the lock-free playback ring.
     pub fn push_sequenced_packet(&self, seq: u32, payload: &[u8], now_ms: u64) {
-        if let Ok(mut input) = self.input.lock() {
-            input.push_sequenced_s16le_bytes(seq, payload, now_ms);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.input.push_sequenced_s16le_bytes(seq, payload, now_ms);
         }
     }
 
     /// Push decoded or PLC interleaved stereo `i16` samples directly into the playback ring.
     pub fn push_s16le_samples(&self, samples: &[i16], now_ms: u64) {
-        if let Ok(mut input) = self.input.lock() {
-            input.push_s16le_samples(samples, now_ms);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.input.push_s16le_samples(samples, now_ms);
         }
     }
 
     /// Push sequenced decoded stereo `i16` samples while updating inter-arrival jitter tracking.
     pub fn push_sequenced_s16le_samples(&self, seq: u32, samples: &[i16], now_ms: u64) {
-        if let Ok(mut input) = self.input.lock() {
-            input.push_sequenced_s16le_samples(seq, samples, now_ms);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .input
+                .push_sequenced_s16le_samples(seq, samples, now_ms);
         }
     }
 
     /// Record a sequenced DTX silence keepalive without corrupting jitter estimation.
     pub fn push_dtx_keepalive(&self, seq: u32, now_ms: u64) {
-        if let Ok(mut input) = self.input.lock() {
-            input.push_dtx_keepalive(seq, now_ms);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.input.push_dtx_keepalive(seq, now_ms);
         }
     }
 
-    /// Immediately zero and lock the playback ring on session stop/revocation (lock-free).
+    /// Immediately zero and lock the playback ring on session stop/revocation.
     pub fn revoke(&self) {
-        self.control.revoke();
+        self.revoked.store(true, Ordering::Release);
+        if let Ok(guard) = self.inner.lock() {
+            guard.control.revoke();
+        }
     }
 
     /// Update live playback gain in tenths of a dB without interrupting the `CoreAudio` stream.
@@ -315,16 +511,24 @@ impl MacAudioPlayback {
         );
     }
 
-    /// Snapshot live ring health counters (lock-free).
+    /// Snapshot live ring health counters.
     #[must_use]
     pub fn stats(&self) -> RingStats {
-        self.control.ring_stats()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control
+            .ring_stats()
     }
 
-    /// Snapshot full real-time playback telemetry including jitter EMA and ASRC ppm (lock-free).
+    /// Snapshot full real-time playback telemetry including jitter EMA and ASRC ppm.
     #[must_use]
     pub fn rt_stats(&self) -> RtRingStats {
-        self.control.stats()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control
+            .stats()
     }
 }
 
@@ -335,6 +539,7 @@ fn build_output_stream_with_config(
     sample_format: SampleFormat,
     config: StreamConfig,
     gain_bits: Arc<AtomicU32>,
+    needs_reopen: Arc<AtomicBool>,
     epoch_start: Instant,
 ) -> Result<(Stream, LockFreeAudioInput, LockFreeAudioControl), AudioError> {
     let out_rate_hz = config.sample_rate;
@@ -346,7 +551,17 @@ fn build_output_stream_with_config(
         AdaptiveJitterConfig::default(),
     );
     let control = audio_in.control();
-    let err_fn = |err| eprintln!("macOS CoreAudio output error: {err}");
+    let err_fn = move |err: cpal::Error| {
+        eprintln!("macOS CoreAudio output error: {err}");
+        if matches!(
+            err.kind(),
+            cpal::ErrorKind::DeviceNotAvailable
+                | cpal::ErrorKind::StreamInvalidated
+                | cpal::ErrorKind::DeviceChanged
+        ) {
+            needs_reopen.store(true, Ordering::Release);
+        }
+    };
 
     let stream = match sample_format {
         SampleFormat::F32 => device
@@ -765,5 +980,54 @@ mod tests {
         assert_eq!(clamp_output_buffer_frames(256, 1_024), 256);
         assert_eq!(clamp_output_buffer_frames(16, 64), 64);
         assert_eq!(clamp_output_buffer_frames(512, 64), 128);
+    }
+
+    #[test]
+    fn should_reopen_playback_tracks_errors_default_route_and_rate_changes() {
+        // Explicit stream disconnect / invalidation always reopens even with a pinned filter.
+        assert!(should_reopen_playback(
+            true,
+            false,
+            "WH-1000XM4",
+            44_100,
+            Some("WH-1000XM4"),
+            Some(44_100),
+        ));
+        // Steady default output: no reopen.
+        assert!(!should_reopen_playback(
+            false,
+            true,
+            "WH-1000XM4",
+            44_100,
+            Some("WH-1000XM4"),
+            Some(44_100),
+        ));
+        // Bluetooth headset disconnected -> macOS switched default to Speakers.
+        assert!(should_reopen_playback(
+            false,
+            true,
+            "WH-1000XM4",
+            44_100,
+            Some("MacBook Pro Speakers"),
+            Some(96_000),
+        ));
+        // Bluetooth headset switched HFP 16 kHz -> A2DP 44.1 kHz on the same device name.
+        assert!(should_reopen_playback(
+            false,
+            true,
+            "WH-1000XM4",
+            16_000,
+            Some("WH-1000XM4"),
+            Some(44_100),
+        ));
+        // Pinned explicit output ignores default route changes when no error occurred.
+        assert!(!should_reopen_playback(
+            false,
+            false,
+            "WH-1000XM4",
+            44_100,
+            Some("MacBook Pro Speakers"),
+            Some(96_000),
+        ));
     }
 }
