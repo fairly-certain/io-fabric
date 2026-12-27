@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [coreload-fast-4core-4thread-16gb, groundbox-macos-6vcpu]
     steps:
       - uses: actions/checkout@v4
 
