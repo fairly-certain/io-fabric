@@ -59,3 +59,7 @@ install: release
 	mkdir -p "$(HOME)/.local/bin"
 	ln -sf "$(CURDIR)/target/release/io-fabric" "$(HOME)/.local/bin/io-fabric"
 	"$(HOME)/.local/bin/io-fabric" --version
+	@pkg_version="$$(awk -F'"' '/^version = /{print $$2; exit}' Cargo.toml)" && \
+	git_sha="$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" && \
+	python3 -I scripts/write-component-receipt.py \
+		io-fabric "$$pkg_version" "$$git_sha" local true "$(HOME)/.local/bin/io-fabric" ""
