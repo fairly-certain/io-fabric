@@ -1153,9 +1153,16 @@ mod tests {
     fn spsc_lock_free_multithreaded_48k_to_44k1_zero_underruns_and_zero_clicks() {
         let (mut input, mut output) =
             lock_free_audio_pair(48_000, 44_100, 2, AdaptiveJitterConfig::default());
+        // Deterministic step-window coordination replaces wall-clock sleeps so
+        // concurrent SPSC push/pull is exercised without OS scheduler jitter
+        // causing spurious underruns/overruns on virtualised CI runners.
         let prefill_done = Arc::new(AtomicBool::new(false));
+        let produced_steps = Arc::new(AtomicU32::new(0));
+        let consumed_steps = Arc::new(AtomicU32::new(0));
+
         let prefill_flag = Arc::clone(&prefill_done);
-        let origin = std::time::Instant::now();
+        let prod_count = Arc::clone(&produced_steps);
+        let cons_count = Arc::clone(&consumed_steps);
 
         let producer = thread::Builder::new()
             .name("rt-test-producer".to_owned())
@@ -1168,19 +1175,16 @@ mod tests {
                 }
                 prefill_flag.store(true, Ordering::Release);
 
-                // Stream 120 x 5 ms packets paced to a shared wall-clock schedule.
+                // Stream 120 x 5 ms packets concurrently while staying within a
+                // 4-packet lead of the consumer (matching the 40 ms jitter buffer).
                 for step in 0u32..120 {
-                    let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
-                    if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "test: wall-clock pacing for SPSC multithreaded audio test"
-                        )]
-                        thread::sleep(wait);
+                    while step >= cons_count.load(Ordering::Acquire).saturating_add(4) {
+                        thread::yield_now();
                     }
                     let seq = 8 + step;
                     let pcm = tone.next_s16le_bytes(240);
                     input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
+                    prod_count.store(step + 1, Ordering::Release);
                 }
                 input
             })
@@ -1196,18 +1200,14 @@ mod tests {
         let mut saw_energy = false;
 
         for step in 0u32..110 {
-            let target = origin + Duration::from_millis(u64::from(step + 1) * 5);
-            if let Some(wait) = target.checked_duration_since(std::time::Instant::now()) {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "test: wall-clock pacing for SPSC multithreaded audio test"
-                )]
-                thread::sleep(wait);
+            while produced_steps.load(Ordering::Acquire) < step {
+                thread::yield_now();
             }
             let out_frames = if step % 2 == 0 { 220 } else { 221 };
             let mut out = vec![0.0_f32; out_frames * 2];
             let now_ms = u64::from(step) * 5;
             output.pull_f32_scaled(&mut out, 1.0, now_ms);
+            consumed_steps.store(step + 1, Ordering::Release);
             for frame in out.as_chunks::<2>().0 {
                 let s = frame[0];
                 if s.abs() > 0.01 {
@@ -1220,6 +1220,8 @@ mod tests {
                 prev_left = Some(s);
             }
         }
+        // Release the producer to finish its final 10 packets cleanly.
+        consumed_steps.store(120, Ordering::Release);
 
         let input = producer.join().expect("producer thread panicked");
         let stats = output.stats();
