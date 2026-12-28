@@ -937,7 +937,9 @@ where
                     break;
                 }
                 #[cfg(target_os = "macos")]
-                if let Some(pb) = &mac_pb_fb {
+                if let Some(pb) = &mac_pb_fb
+                    && pb.should_check_reopen_now()
+                {
                     let pb_check = Arc::clone(pb);
                     match tokio::task::spawn_blocking(move || pb_check.check_and_reopen_if_needed())
                         .await
