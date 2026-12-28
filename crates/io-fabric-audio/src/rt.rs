@@ -1153,13 +1153,9 @@ mod tests {
     fn spsc_lock_free_multithreaded_48k_to_44k1_zero_underruns_and_zero_clicks() {
         let (mut input, mut output) =
             lock_free_audio_pair(48_000, 44_100, 2, AdaptiveJitterConfig::default());
-        // Deterministic step-window coordination replaces wall-clock sleeps so
-        // concurrent SPSC push/pull is exercised without OS scheduler jitter
-        // causing spurious underruns/overruns on virtualised CI runners.
         let prefill_done = Arc::new(AtomicBool::new(false));
         let produced_steps = Arc::new(AtomicU32::new(0));
         let consumed_steps = Arc::new(AtomicU32::new(0));
-
         let prefill_flag = Arc::clone(&prefill_done);
         let prod_count = Arc::clone(&produced_steps);
         let cons_count = Arc::clone(&consumed_steps);
@@ -1168,15 +1164,12 @@ mod tests {
             .name("rt-test-producer".to_owned())
             .spawn(move || {
                 let mut tone = ToneGenerator::new(440.0, 48_000, 2, 0.4);
-                // Pre-fill 40 ms (8 packets) before consumer begins pulling.
                 for seq in 0u32..8 {
                     let pcm = tone.next_s16le_bytes(240);
                     input.push_sequenced_s16le_bytes_us(seq, &pcm, u64::from(seq) * 5_000);
                 }
                 prefill_flag.store(true, Ordering::Release);
-
-                // Stream 120 x 5 ms packets concurrently while staying within a
-                // 4-packet lead of the consumer (matching the 40 ms jitter buffer).
+                // Bounded 4-packet lead keeps concurrent push/pull inside the 40 ms jitter buffer.
                 for step in 0u32..120 {
                     while step >= cons_count.load(Ordering::Acquire).saturating_add(4) {
                         thread::yield_now();
