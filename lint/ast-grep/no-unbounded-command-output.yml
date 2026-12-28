@@ -2,10 +2,11 @@ id: no-unbounded-command-output
 language: rust
 severity: error
 message: >-
-  Avoid unbounded `.output()` on `Command` in `io-fabric-actuators`. Use the bounded
+  Avoid unbounded `.output()` on `Command` in `io-fabric-actuators` and `io-fabric-cli`. Use the bounded
   subprocess helper (`run_cmd_bounded` / `run_cmd_bounded_async`) with explicit timeout and byte cap.
 files:
   - crates/io-fabric-actuators/src/**/*.rs
+  - crates/io-fabric-cli/src/**/*.rs
 rule:
   kind: call_expression
   pattern: $RECEIVER.output()

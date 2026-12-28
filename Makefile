@@ -18,9 +18,9 @@ endif
 endif
 endif
 
-.PHONY: check fmt fmt-check fmt-fix lint ast-grep test discover sim release install
+.PHONY: check fmt fmt-check fmt-fix lint ast-grep file-sizes test-scripts test discover sim release install
 
-check: fmt-check lint ast-grep test
+check: fmt-check lint ast-grep file-sizes test-scripts test
 
 fmt:
 	$(CARGO) fmt --all -- --check
@@ -35,6 +35,14 @@ lint:
 
 ast-grep:
 	bash scripts/ast-grep.sh
+
+file-sizes:
+	python3 -I -B scripts/check-file-sizes.py
+
+test-scripts:
+	python3 -I -B scripts/test_release_catalog.py
+	uv run --no-project --python 3.14 --with numpy --with scipy --with matplotlib --with loguru --with pytest pytest -q scripts/test_audio_quality_eval.py
+	uv run --no-project --python 3.14 --with numpy --with matplotlib --with loguru --with pytest pytest -q scripts/test_resource_budget_eval.py
 
 test:
 	$(CARGO) nextest run $(CARGO_FLAGS) --no-tests=fail

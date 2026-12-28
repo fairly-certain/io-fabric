@@ -1,0 +1,37 @@
+# Verified repo invariants for `io-fabric`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "io-fabric"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:io-fabric@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "io-fabric-protocol and io-fabric-arbiter must stay pure (#![forbid(unsafe_code)], zero filesystem/network/OS/wall-clock I/O; explicit monotonic now_ms: u64). Never add wgpu, UI, or screen-capture dependencies to core crates."
+fix = "Keep OS I/O and actuators out of protocol and arbiter crates."
+path_globs = ["crates/io-fabric-protocol/**", "crates/io-fabric-arbiter/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:io-fabric@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Use bounded subprocess helpers (run_cmd_bounded / run_cmd_bounded_async) with explicit timeout and byte cap; never use unbounded Command::output() in io-fabric-actuators or io-fabric-cli. Call-probe errors must preserve last confirmed busy state, never synthesise idle."
+fix = "Route subprocess calls through bounded helpers enforced by lint/ast-grep/no-unbounded-command-output.yml."
+path_globs = ["crates/io-fabric-actuators/**", "crates/io-fabric-cli/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:io-fabric@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Leases must be TTL-bounded and strictly attenuating (parent.can_attenuate_to(child)). Keep external crate deps exact-pinned in root Cargo.toml and keep Rust files under 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
+fix = "Run make check (and make test-scripts / make file-sizes) before committing."
+path_globs = ["Cargo.toml", "crates/**", "scripts/file-size-owed.json"]
+trust = "human-authored"

@@ -1,0 +1,19 @@
+{
+  "crates/io-fabric-actuators/src/call_activity.rs": 1128,
+  "crates/io-fabric-actuators/src/discover.rs": 890,
+  "crates/io-fabric-arbiter/src/arbiter.rs": 1086,
+  "crates/io-fabric-audio/src/codec.rs": 1091,
+  "crates/io-fabric-audio/src/fec.rs": 1003,
+  "crates/io-fabric-audio/src/linux.rs": 1332,
+  "crates/io-fabric-audio/src/linux_pw.rs": 1752,
+  "crates/io-fabric-audio/src/macos.rs": 1081,
+  "crates/io-fabric-audio/src/macos_capture.rs": 1361,
+  "crates/io-fabric-audio/src/reorder.rs": 834,
+  "crates/io-fabric-audio/src/rt.rs": 1855,
+  "crates/io-fabric-cli/src/bench.rs": 1727,
+  "crates/io-fabric-cli/src/daemon.rs": 2668,
+  "crates/io-fabric-cli/src/live.rs": 2091,
+  "crates/io-fabric-cli/src/main.rs": 1496,
+  "crates/io-fabric-cli/src/perfetto_export.rs": 874,
+  "crates/io-fabric-transport/src/quic.rs": 798
+}
