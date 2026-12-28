@@ -24,6 +24,8 @@ pub mod linux_pw;
 pub mod macos;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_capture;
+#[cfg(any(target_os = "macos", test))]
+mod macos_reopen;
 
 pub use adaptive::{
     AdaptiveLinkConfig, AdaptiveLinkController, LinkProfile, LinkProfileDecision,

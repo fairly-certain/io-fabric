@@ -20,37 +20,7 @@ pub fn clamp_output_buffer_frames(min: u32, max: u32) -> u32 {
     PREFERRED_OUTPUT_BUFFER_FRAMES.clamp(lo, hi)
 }
 
-/// Decide whether a `CoreAudio` playback stream needs reopening given an explicit stream error
-/// flag (`DeviceNotAvailable` / `StreamInvalidated` / `DeviceChanged`), whether the stream
-/// follows the macOS system default output, and the active vs current default output name/rate.
-#[must_use]
-pub fn should_reopen_playback(
-    needs_reopen_flag: bool,
-    follows_default: bool,
-    active_device: &str,
-    active_rate_hz: u32,
-    current_default_device: Option<&str>,
-    current_default_rate_hz: Option<u32>,
-) -> bool {
-    if needs_reopen_flag {
-        return true;
-    }
-    if !follows_default {
-        return false;
-    }
-    if let Some(cur_dev) = current_default_device
-        && cur_dev != active_device
-    {
-        return true;
-    }
-    if let Some(cur_rate) = current_default_rate_hz
-        && cur_rate > 0
-        && cur_rate != active_rate_hz
-    {
-        return true;
-    }
-    false
-}
+pub use crate::macos_reopen::should_reopen_playback;
 
 /// Compute total `CoreAudio` output hardware latency in milliseconds from frame counts.
 ///
@@ -76,6 +46,8 @@ pub fn compute_output_latency_ms(
 #[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::AudioError;
 #[cfg(all(target_os = "macos", feature = "cpal-backend"))]
+use crate::macos_reopen::{ReopenScheduler, hal_listener::AudioRouteChangeListener};
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::mixer::tenths_db_to_linear;
 #[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use crate::ring::RingStats;
@@ -92,8 +64,8 @@ use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedBuff
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 use std::sync::{Arc, Mutex};
-#[cfg(any(test, all(target_os = "macos", feature = "cpal-backend")))]
-use std::time::{Duration, Instant};
+#[cfg(all(target_os = "macos", feature = "cpal-backend"))]
+use std::time::Instant;
 
 /// Query total `CoreAudio` HAL output hardware latency (device + stream + safety offset + I/O
 /// buffer size) in milliseconds for the named output device (or default output when empty).
@@ -222,104 +194,11 @@ struct ActivePlayback {
     initial_hw_latency_ms: f64,
 }
 
-/// Exponential backoff delays when reopening a disconnected `CoreAudio` output device fails
-/// (for example a powered-off Bluetooth headset). Any `kAudioHardwarePropertyDevices` or
-/// `kAudioHardwarePropertyDefaultOutputDevice` HAL notification clears the backoff immediately.
-#[cfg(any(test, all(target_os = "macos", feature = "cpal-backend")))]
-const REOPEN_BACKOFF_SCHEDULE: &[Duration] = &[
-    Duration::from_millis(500),
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_secs(30),
-];
-
-/// Low-frequency safety poll while the stream is healthy and `CoreAudio` HAL route listeners are
-/// active, eliminating 2 Hz device enumeration when nothing has changed.
-#[cfg(any(test, all(target_os = "macos", feature = "cpal-backend")))]
-const HEALTHY_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Pure backoff and poll-gating state for [`MacAudioPlayback::check_and_reopen_if_needed`].
-#[cfg(any(test, all(target_os = "macos", feature = "cpal-backend")))]
-#[derive(Debug)]
-struct ReopenScheduler {
-    consecutive_failures: usize,
-    next_attempt_at: Option<Instant>,
-    last_healthy_poll: Instant,
-}
-
-#[cfg(any(test, all(target_os = "macos", feature = "cpal-backend")))]
-impl ReopenScheduler {
-    fn new(now: Instant) -> Self {
-        Self {
-            consecutive_failures: 0,
-            next_attempt_at: None,
-            last_healthy_poll: now,
-        }
-    }
-
-    /// Cheap non-mutating check used to skip spawning a blocking worker when no probe is due.
-    fn is_due(
-        &self,
-        now: Instant,
-        stream_needs_reopen: bool,
-        hw_changed: bool,
-        listener_active: bool,
-    ) -> bool {
-        if hw_changed {
-            return true;
-        }
-        if stream_needs_reopen {
-            return self.next_attempt_at.is_none_or(|due| now >= due);
-        }
-        if !listener_active {
-            return true;
-        }
-        now.saturating_duration_since(self.last_healthy_poll) >= HEALTHY_FALLBACK_POLL_INTERVAL
-    }
-
-    fn begin_probe(
-        &mut self,
-        now: Instant,
-        stream_needs_reopen: bool,
-        hw_changed: bool,
-        listener_active: bool,
-    ) -> bool {
-        if !self.is_due(now, stream_needs_reopen, hw_changed, listener_active) {
-            return false;
-        }
-        if hw_changed {
-            self.next_attempt_at = None;
-        }
-        self.last_healthy_poll = now;
-        true
-    }
-
-    fn record_success(&mut self, now: Instant) {
-        self.consecutive_failures = 0;
-        self.next_attempt_at = None;
-        self.last_healthy_poll = now;
-    }
-
-    fn record_failure(&mut self, now: Instant) -> Duration {
-        let idx = self
-            .consecutive_failures
-            .min(REOPEN_BACKOFF_SCHEDULE.len() - 1);
-        let delay = REOPEN_BACKOFF_SCHEDULE[idx];
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.next_attempt_at = Some(now + delay);
-        delay
-    }
-}
-
 /// Live macOS `CoreAudio` output pulling directly from a lock-free adaptive cubic ASRC ring.
 ///
-/// Automatically tracks stream invalidation / disconnect errors and macOS default output route
-/// changes (for example Bluetooth headset connect/disconnect or HFP <-> A2DP rate switches) via
-/// `CoreAudio` HAL property listeners (`kAudioHardwarePropertyDevices` and
-/// `kAudioHardwarePropertyDefaultOutputDevice`) plus exponential backoff when a pinned device is
-/// offline, so callers can reopen onto the live hardware device via
-/// [`Self::check_and_reopen_if_needed`] without tearing down the QUIC transport or busy-polling.
+/// Tracks stream disconnects and route changes via `CoreAudio` HAL listeners plus exponential
+/// backoff ([`crate::macos_reopen`]) so callers can reopen via [`Self::check_and_reopen_if_needed`]
+/// without tearing down the QUIC transport or busy-polling.
 #[cfg(all(target_os = "macos", feature = "cpal-backend"))]
 pub struct MacAudioPlayback {
     inner: Mutex<ActivePlayback>,
@@ -329,7 +208,7 @@ pub struct MacAudioPlayback {
     gain_bits: Arc<AtomicU32>,
     revoked: Arc<AtomicBool>,
     hw_changed: Arc<AtomicBool>,
-    hw_listener: hw_latency_ffi::AudioRouteChangeListener,
+    hw_listener: AudioRouteChangeListener,
     reopen_scheduler: Mutex<ReopenScheduler>,
 }
 
@@ -451,8 +330,7 @@ impl MacAudioPlayback {
             open_active_playback(device_filter, in_sample_rate_hz, &gain_bits, epoch_start)?;
 
         let hw_changed = Arc::new(AtomicBool::new(false));
-        let hw_listener =
-            hw_latency_ffi::AudioRouteChangeListener::register(Arc::clone(&hw_changed));
+        let hw_listener = AudioRouteChangeListener::register(Arc::clone(&hw_changed));
         let now = Instant::now();
 
         Ok(Self {
@@ -836,8 +714,6 @@ fn select_output_device(host: &cpal::Host, filter: Option<&str>) -> Result<Devic
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod hw_latency_ffi {
-    #[cfg(feature = "cpal-backend")]
-    use objc2_core_audio::{AudioObjectAddPropertyListener, AudioObjectRemovePropertyListener};
     use objc2_core_audio::{
         AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
         AudioObjectPropertyAddress, kAudioDevicePropertyBufferFrameSize,
@@ -852,131 +728,6 @@ mod hw_latency_ffi {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{self, NonNull};
-    #[cfg(feature = "cpal-backend")]
-    use std::sync::Arc;
-    #[cfg(feature = "cpal-backend")]
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[cfg(feature = "cpal-backend")]
-    unsafe extern "C-unwind" fn audio_route_change_callback(
-        _object_id: AudioObjectID,
-        _num_addresses: u32,
-        _addresses: NonNull<AudioObjectPropertyAddress>,
-        client_data: *mut c_void,
-    ) -> i32 {
-        if !client_data.is_null() {
-            // SAFETY: `client_data` was produced by `Arc::into_raw` on an `Arc<AtomicBool>`
-            // owned by `AudioRouteChangeListener`, which removes this listener synchronously in
-            // `Drop` before calling `Arc::from_raw`.
-            let flag = unsafe { &*(client_data.cast::<AtomicBool>()) };
-            flag.store(true, Ordering::Release);
-        }
-        kAudioHardwareNoError
-    }
-
-    /// RAII guard for `CoreAudio` HAL `kAudioHardwarePropertyDevices` and
-    /// `kAudioHardwarePropertyDefaultOutputDevice` notifications.
-    #[cfg(feature = "cpal-backend")]
-    pub(super) struct AudioRouteChangeListener {
-        raw_ctx: *const AtomicBool,
-        registered_devices: bool,
-        registered_default_out: bool,
-    }
-
-    // SAFETY: `raw_ctx` points to an `Arc<AtomicBool>` (`Send + Sync`) and CoreAudio's
-    // `AudioObjectRemovePropertyListener` is thread-safe.
-    #[cfg(feature = "cpal-backend")]
-    unsafe impl Send for AudioRouteChangeListener {}
-    #[cfg(feature = "cpal-backend")]
-    unsafe impl Sync for AudioRouteChangeListener {}
-
-    #[cfg(feature = "cpal-backend")]
-    impl AudioRouteChangeListener {
-        pub(super) fn register(flag: Arc<AtomicBool>) -> Self {
-            let raw_ctx = Arc::into_raw(flag);
-            let ctx_ptr = raw_ctx.cast_mut().cast::<c_void>();
-            let dev_addr = prop_addr(
-                kAudioHardwarePropertyDevices,
-                kAudioObjectPropertyScopeGlobal,
-            );
-            let out_addr = prop_addr(
-                kAudioHardwarePropertyDefaultOutputDevice,
-                kAudioObjectPropertyScopeGlobal,
-            );
-            // SAFETY: `dev_addr` and `out_addr` are valid property addresses, the callback is
-            // real-time safe (single atomic store), and `ctx_ptr` remains valid until `Drop`
-            // unregisters both listeners.
-            let registered_devices = unsafe {
-                AudioObjectAddPropertyListener(
-                    system_object(),
-                    NonNull::from(&dev_addr),
-                    Some(audio_route_change_callback),
-                    ctx_ptr,
-                ) == kAudioHardwareNoError
-            };
-            let registered_default_out = unsafe {
-                AudioObjectAddPropertyListener(
-                    system_object(),
-                    NonNull::from(&out_addr),
-                    Some(audio_route_change_callback),
-                    ctx_ptr,
-                ) == kAudioHardwareNoError
-            };
-            Self {
-                raw_ctx,
-                registered_devices,
-                registered_default_out,
-            }
-        }
-
-        pub(super) fn is_active(&self) -> bool {
-            self.registered_devices || self.registered_default_out
-        }
-    }
-
-    #[cfg(feature = "cpal-backend")]
-    impl Drop for AudioRouteChangeListener {
-        fn drop(&mut self) {
-            let ctx_ptr = self.raw_ctx.cast_mut().cast::<c_void>();
-            if self.registered_devices {
-                let addr = prop_addr(
-                    kAudioHardwarePropertyDevices,
-                    kAudioObjectPropertyScopeGlobal,
-                );
-                // SAFETY: Matches the exact address, callback, and client data passed to
-                // `AudioObjectAddPropertyListener`. CoreAudio synchronizes removal before return.
-                unsafe {
-                    let _ = AudioObjectRemovePropertyListener(
-                        system_object(),
-                        NonNull::from(&addr),
-                        Some(audio_route_change_callback),
-                        ctx_ptr,
-                    );
-                }
-            }
-            if self.registered_default_out {
-                let addr = prop_addr(
-                    kAudioHardwarePropertyDefaultOutputDevice,
-                    kAudioObjectPropertyScopeGlobal,
-                );
-                // SAFETY: Matches the exact address, callback, and client data passed to
-                // `AudioObjectAddPropertyListener`.
-                unsafe {
-                    let _ = AudioObjectRemovePropertyListener(
-                        system_object(),
-                        NonNull::from(&addr),
-                        Some(audio_route_change_callback),
-                        ctx_ptr,
-                    );
-                }
-            }
-            // SAFETY: Both listeners have been removed above, so no callback can dereference
-            // `raw_ctx` again; reclaim the `Arc` reference created in `register`.
-            unsafe {
-                drop(Arc::from_raw(self.raw_ctx));
-            }
-        }
-    }
 
     fn system_object() -> AudioObjectID {
         kAudioObjectSystemObject as AudioObjectID
@@ -1314,94 +1065,5 @@ mod tests {
         assert_eq!(clamp_output_buffer_frames(256, 1_024), 256);
         assert_eq!(clamp_output_buffer_frames(16, 64), 64);
         assert_eq!(clamp_output_buffer_frames(512, 64), 128);
-    }
-
-    #[test]
-    fn should_reopen_playback_tracks_errors_default_route_and_rate_changes() {
-        // Explicit stream disconnect / invalidation always reopens even with a pinned filter.
-        assert!(should_reopen_playback(
-            true,
-            false,
-            "WH-1000XM4",
-            44_100,
-            Some("WH-1000XM4"),
-            Some(44_100),
-        ));
-        // Steady default output: no reopen.
-        assert!(!should_reopen_playback(
-            false,
-            true,
-            "WH-1000XM4",
-            44_100,
-            Some("WH-1000XM4"),
-            Some(44_100),
-        ));
-        // Bluetooth headset disconnected -> macOS switched default to Speakers.
-        assert!(should_reopen_playback(
-            false,
-            true,
-            "WH-1000XM4",
-            44_100,
-            Some("MacBook Pro Speakers"),
-            Some(96_000),
-        ));
-        // Bluetooth headset switched HFP 16 kHz -> A2DP 44.1 kHz on the same device name.
-        assert!(should_reopen_playback(
-            false,
-            true,
-            "WH-1000XM4",
-            16_000,
-            Some("WH-1000XM4"),
-            Some(44_100),
-        ));
-        // Pinned explicit output ignores default route changes when no error occurred.
-        assert!(!should_reopen_playback(
-            false,
-            false,
-            "WH-1000XM4",
-            44_100,
-            Some("MacBook Pro Speakers"),
-            Some(96_000),
-        ));
-    }
-
-    #[test]
-    fn reopen_scheduler_backs_off_when_offline_and_wakes_immediately_on_hw_change() {
-        let t0 = Instant::now();
-        let mut sched = ReopenScheduler::new(t0);
-
-        // Healthy with active HAL listener: skips 500 ms ticks until 30 s fallback elapses.
-        assert!(!sched.begin_probe(t0 + Duration::from_millis(500), false, false, true));
-        assert!(sched.begin_probe(t0 + Duration::from_secs(30), false, false, true));
-
-        // Disconnected stream: first attempt runs immediately, then backs off 500ms -> 2s -> 5s -> 15s -> 30s.
-        let t1 = t0 + Duration::from_secs(31);
-        assert!(sched.begin_probe(t1, true, false, true));
-        assert_eq!(sched.record_failure(t1), Duration::from_millis(500));
-        assert!(!sched.is_due(t1 + Duration::from_millis(400), true, false, true));
-        assert!(sched.begin_probe(t1 + Duration::from_millis(500), true, false, true));
-
-        let t2 = t1 + Duration::from_millis(500);
-        assert_eq!(sched.record_failure(t2), Duration::from_secs(2));
-        assert!(!sched.is_due(t2 + Duration::from_secs(1), true, false, true));
-        assert!(sched.begin_probe(t2 + Duration::from_secs(2), true, false, true));
-
-        let t3 = t2 + Duration::from_secs(2);
-        assert_eq!(sched.record_failure(t3), Duration::from_secs(5));
-        assert!(!sched.is_due(t3 + Duration::from_secs(4), true, false, true));
-
-        // CoreAudio HAL device-connect event cancels the backoff immediately.
-        assert!(sched.is_due(t3 + Duration::from_millis(100), true, true, true));
-        assert!(sched.begin_probe(t3 + Duration::from_millis(100), true, true, true));
-        sched.record_success(t3 + Duration::from_millis(100));
-        assert_eq!(sched.consecutive_failures, 0);
-        assert_eq!(sched.next_attempt_at, None);
-    }
-
-    #[test]
-    fn reopen_scheduler_falls_back_to_polling_when_hal_listener_unavailable() {
-        let t0 = Instant::now();
-        let mut sched = ReopenScheduler::new(t0);
-        assert!(sched.begin_probe(t0 + Duration::from_millis(500), false, false, false));
     }
 }

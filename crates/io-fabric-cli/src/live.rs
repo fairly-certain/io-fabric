@@ -950,9 +950,7 @@ where
                                 "Reopened macOS CoreAudio output: {name} ({rate} Hz direct CoreAudio lock-free ASRC, hw_lat={hw_lat:.1}ms)"
                             );
                         }
-                        Ok(Ok(None)) => {
-                            last_reopen_err = None;
-                        }
+                        Ok(Ok(None)) => last_reopen_err = None,
                         Ok(Err(err)) => {
                             let msg = err.to_string();
                             if last_reopen_err.as_deref() != Some(msg.as_str()) {
