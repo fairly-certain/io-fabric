@@ -23,6 +23,7 @@ severity = 3
 knowledge_class = "private-org"
 fact = "Use bounded subprocess helpers (run_cmd_bounded / run_cmd_bounded_async) with explicit timeout and byte cap; never use unbounded Command::output() in io-fabric-actuators or io-fabric-cli."
 fix = "Route subprocess calls through bounded helpers enforced by lint/ast-grep/no-unbounded-command-output.yml."
+error_needle = "no-unbounded-command-output"
 path_globs = ["crates/io-fabric-actuators/**", "crates/io-fabric-cli/**"]
 trust = "human-authored"
 
@@ -43,5 +44,6 @@ severity = 2
 knowledge_class = "private-org"
 fact = "Leases must be TTL-bounded and strictly attenuating (parent.can_attenuate_to(child)). Keep external crate deps exact-pinned in root Cargo.toml and keep Rust files under 750 lines (or their shrinking ceiling in scripts/file-size-owed.json)."
 fix = "Run make check (and make test-scripts / make file-sizes) before committing."
+error_regex = "(lease attenuation violation:|\\[check-file-sizes\\] FAIL:)"
 path_globs = ["Cargo.toml", "crates/**", "scripts/file-size-owed.json"]
 trust = "human-authored"
