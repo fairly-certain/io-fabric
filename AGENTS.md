@@ -3,6 +3,8 @@
 ## Repository Invariants
 
 - **Pure core (`io-fabric-protocol`, `io-fabric-arbiter`):** `#![forbid(unsafe_code)]`, zero filesystem, network, OS, or wall-clock I/O. Every time-dependent transition accepts an explicit monotonic `now_ms: u64`.
+- **Canonical owners & boundary lints:** `io-fabric-actuators` owns bounded subprocesses and watchers, `io-fabric-transport` owns QUIC/TLS/identity, `io-fabric-audio` owns DSP/PipeWire/CoreAudio loops, and `io-fabric-client` owns `io-fabric.sock` RPC plus `FakeFabricClient`. Root `clippy.toml` bans raw `Command::new` (`std`/`tokio`), `std::thread::spawn`, and `std::thread::sleep` (allowing `unwrap`/`expect` in tests); `bash lint/planted/check.sh` proves every entry fires.
+- **Deterministic & fault testing:** Drive `io-fabric-arbiter` state transitions with explicit monotonic `now_ms` values, test IPC/UI flows against `FakeFabricClient`, and test call-probe timeout/oversized-output/error fault paths to verify busy-state fail-safe preservation.
 - **Zero UI and zero video coupling:** Never add `wgpu`, UI frameworks, or screen-capture dependencies to core crates. Screen streaming is an external consumer endpoint, never the owner of audio, mic, or camera leases.
 - **Lease safety:** Leases must be TTL-bounded and strictly attenuating (`parent.can_attenuate_to(child)`). Never allow ambient authority or widening re-delegation.
 - **Call protection:** `RoutingPolicy::FollowFocusUnlessBusy` must never hijack an endpoint marked busy (for example an active call microphone) when cursor focus moves.

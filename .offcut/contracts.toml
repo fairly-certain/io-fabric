@@ -47,3 +47,14 @@ fix = "Run make check (and make test-scripts / make file-sizes) before committin
 error_regex = "(lease attenuation violation:|\\[check-file-sizes\\] FAIL:)"
 path_globs = ["Cargo.toml", "crates/**", "scripts/file-size-owed.json"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:io-fabric@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml bans raw Command::new (std/tokio), std::thread::spawn, and std::thread::sleep (allow-unwrap/expect-in-tests = true); bash lint/planted/check.sh proves every entry fires."
+fix = "Route OS calls through canonical owners (io-fabric-actuators bounded runners, io-fabric-audio RT loops, io-fabric-client FakeFabricClient) and annotate approved homes with #[expect(clippy::disallowed_methods, reason = \"home(...): ...\")]."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "rust-toolchain.toml", "lint/planted/**", "crates/**"]
+trust = "human-authored"

@@ -1,7 +1,8 @@
-# Workspace clippy configuration. Tests may unwrap since a panic is the failure report.
+# Workspace clippy configuration. Tests may unwrap or expect since a panic is the failure report.
 #
 # This is the only clippy.toml: a member's own file would replace this one, not merge with it.
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 
 disallowed-methods = [
     { path = "std::process::Command::new", reason = "use the bounded subprocess helper in io-fabric-actuators" },

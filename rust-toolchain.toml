@@ -1,0 +1,7 @@
+# The Rust toolchain floor for every build in this checkout. rustup installs the toolchain and
+# components automatically on first use. Use `RUSTUP_TOOLCHAIN=ohm make check` for fast local
+# development loops; release, install, and CI builds always use stock Rust 1.100.0.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
