@@ -21,8 +21,18 @@ target = "repo:io-fabric@local"
 kind = "repo_override"
 severity = 3
 knowledge_class = "private-org"
-fact = "Use bounded subprocess helpers (run_cmd_bounded / run_cmd_bounded_async) with explicit timeout and byte cap; never use unbounded Command::output() in io-fabric-actuators or io-fabric-cli. Call-probe errors must preserve last confirmed busy state, never synthesise idle."
+fact = "Use bounded subprocess helpers (run_cmd_bounded / run_cmd_bounded_async) with explicit timeout and byte cap; never use unbounded Command::output() in io-fabric-actuators or io-fabric-cli."
 fix = "Route subprocess calls through bounded helpers enforced by lint/ast-grep/no-unbounded-command-output.yml."
+path_globs = ["crates/io-fabric-actuators/**", "crates/io-fabric-cli/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:io-fabric@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Call-probe errors in io-fabric-actuators or io-fabric-cli must preserve the last confirmed busy state and never synthesise idle."
+fix = "Keep the previous confirmed busy state on call-probe errors."
 path_globs = ["crates/io-fabric-actuators/**", "crates/io-fabric-cli/**"]
 trust = "human-authored"
 
