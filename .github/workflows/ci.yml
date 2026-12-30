@@ -7,11 +7,13 @@ on:
       - '**/*.md'
       - 'docs/**'
       - 'LICENSE*'
+      - '.offcut/**'
   pull_request:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
       - 'LICENSE*'
+      - '.offcut/**'
   workflow_dispatch:
 
 concurrency:
